@@ -1,0 +1,26 @@
+[package]
+name = "logi-battery-rgb"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+description = "Minimal standalone event-driven daemon that maps a Logitech HID++ RGB mouse's battery level to its LED colour."
+repository = "https://github.com/FilipeBisinella/logi-battery-rgb"
+readme = "README.md"
+keywords = ["logitech", "hidpp", "rgb", "battery", "macos"]
+categories = ["command-line-utilities", "hardware-support"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+futures-lite = "2"
+openlogi-core = { git = "https://github.com/AprilNEA/OpenLogi", rev = "6e55f3773c7e629d7a81d270532466c16395574d", default-features = false }
+openlogi-hid = { git = "https://github.com/AprilNEA/OpenLogi", rev = "6e55f3773c7e629d7a81d270532466c16395574d" }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

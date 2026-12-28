@@ -1,0 +1,19 @@
+# Third-Party Notices and Attribution
+
+`logi-battery-rgb` builds on open-source HID++ protocol and transport libraries:
+
+## OpenLogi
+- **Project:** [AprilNEA/OpenLogi](https://github.com/AprilNEA/OpenLogi)
+- **Crates used:** `openlogi-hid`, `openlogi-device`, `openlogi-core`, `openlogi-device-registry`, `openlogi-fixture`
+- **License:** Dual-licensed under `MIT OR Apache-2.0`
+- **Copyright:** Copyright (c) 2026 AprilNEA
+
+## openlogi-hidpp (forked from `logy` / `hidpp`)
+- **Project:** [AprilNEA/OpenLogi (`crates/openlogi-hidpp`)](https://github.com/AprilNEA/OpenLogi/tree/master/crates/openlogi-hidpp), forked from [lus/logy](https://github.com/lus/logy)
+- **License:** `0BSD`
+
+## Trademarks
+Logitech, Logitech G, LIGHTSPEED, LIGHTSYNC, and G305 X SUPERLIGHT are trademarks
+or registered trademarks of Logitech International S.A. This project is an
+independent, community-maintained utility and is not affiliated with, endorsed by,
+or sponsored by Logitech.
