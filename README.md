@@ -29,7 +29,7 @@ Percentages between stops are smoothly interpolated in RGB space, then scaled by
 ## Requirements
 
 - **Rust 1.99+** (`rustup update stable`)
-- **macOS:** **Input Monitoring** permission for the terminal (foreground runs) or for `~/.local/bin/logi-battery-rgb` (LaunchAgent). No Accessibility or Camera permissions are required. Quit Logitech G HUB / Logi Options+ so they do not compete for exclusive HID++ access.
+- **macOS permissions:** **None required** for USB LIGHTSPEED receivers (such as the G305 X's `046d:c547`), because macOS allows opening Logitech's vendor-defined HID++ interface without Input Monitoring. Only Bluetooth-direct devices or keyboards that share an `IOHIDDevice` with standard input usages require **Input Monitoring**. No Accessibility or Camera permissions are ever required. Quit Logitech G HUB / Logi Options+ so they do not compete for exclusive HID++ access.
 
 ## Build & Run
 
@@ -81,7 +81,7 @@ cargo build --release
 
 This builds the release binary, installs it to `~/.local/bin/logi-battery-rgb`, writes `~/Library/LaunchAgents/local.logi-battery-rgb.plist`, and loads it into your user `launchd` session (`gui/<uid>`).
 
-**One-time macOS permission step:**
+**macOS permissions:** USB LIGHTSPEED receivers work with no privacy permissions required. Only if your device isn't detected (e.g., Bluetooth-direct or a keyboard):
 1. Open **System Settings → Privacy & Security → Input Monitoring**.
 2. Click **`+`**, press **`⌘⇧G`**, and select `~/.local/bin/logi-battery-rgb`.
 3. Restart the service:

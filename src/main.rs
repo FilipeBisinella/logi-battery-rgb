@@ -361,9 +361,19 @@ async fn reconcile(
     };
 
     if enumerator.open_failures_last_tick() && inventories.is_empty() {
-        warn!(
-            "HID++ device open failed — ensure this binary has macOS Input Monitoring permission"
-        );
+        #[cfg(target_os = "macos")]
+        if !openlogi_hid::permissions::has_access() {
+            warn!(
+                "HID++ device open failed and macOS Input Monitoring is not granted — \
+                 if using Bluetooth or a keyboard, add this binary in System Settings -> Privacy & Security -> Input Monitoring"
+            );
+        } else {
+            warn!(
+                "HID++ device open failed — another app (such as Logitech G HUB or Logi Options+) may hold the device exclusively"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        warn!("HID++ device open failed — check HID device permissions or conflicting apps");
     }
 
     let active_route = active.as_ref().map(|t| t.route.clone());
@@ -834,14 +844,6 @@ async fn main() -> Result<()> {
             .with_env_filter(env_filter)
             .with_target(false)
             .init();
-    }
-
-    #[cfg(target_os = "macos")]
-    if !openlogi_hid::permissions::has_access() {
-        warn!(
-            "macOS Input Monitoring is not granted to this process; \
-             if no devices appear, add this binary in System Settings -> Privacy & Security -> Input Monitoring"
-        );
     }
 
     let mut shutdown = ShutdownSignal::new();
