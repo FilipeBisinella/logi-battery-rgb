@@ -4,13 +4,20 @@
 
 ## OpenLogi
 - **Project:** [AprilNEA/OpenLogi](https://github.com/AprilNEA/OpenLogi)
-- **Crates used:** `openlogi-hid`, `openlogi-device`, `openlogi-core`, `openlogi-device-registry`, `openlogi-fixture`
+- **Crates used:** `openlogi-hid`, `openlogi-device`, `openlogi-core`, `openlogi-device-registry`, `openlogi-fixture`, `openlogi-hidpp-derive`
 - **License:** Dual-licensed under `MIT OR Apache-2.0`
 - **Copyright:** Copyright (c) 2026 AprilNEA
 
 ## openlogi-hidpp (forked from `logy` / `hidpp`)
 - **Project:** [AprilNEA/OpenLogi (`crates/openlogi-hidpp`)](https://github.com/AprilNEA/OpenLogi/tree/master/crates/openlogi-hidpp), forked from [lus/logy](https://github.com/lus/logy)
 - **License:** `0BSD`
+- **Copyright:** Copyright (c) 2025 Lukas Schulte Pelkum
+
+## openlogi-async-hid (forked from `async-hid`)
+- **Project:** [AprilNEA/async-hid](https://github.com/AprilNEA/async-hid)
+- **Crate used:** `openlogi-async-hid`
+- **License:** `MIT`
+- **Authors:** sidit77, OpenLogi contributors
 
 ## Trademarks
 Logitech, Logitech G, LIGHTSPEED, LIGHTSYNC, and G305 X SUPERLIGHT are trademarks

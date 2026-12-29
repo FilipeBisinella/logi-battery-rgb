@@ -7,10 +7,10 @@ Tested on a **Logitech G305 X SUPERLIGHT** over its LIGHTSPEED receiver (`046d:c
 ## Features
 
 - **Event-driven, near-zero idle overhead:** Listens for HID++ push broadcasts (`0x1004` UnifiedBattery / `0x1000` BatteryStatus, `0x1D4B` WirelessDeviceStatus, and receiver `0x41` connection events) plus OS USB/Bluetooth hotplug instead of aggressive polling.
-- **Instant wake-from-sleep restore:** Deep sleep clears volatile RGB RAM on the mouse. On radio wake, reconnect, or macOS host wake, the daemon immediately re-applies the current battery colour.
+- **Instant wake-from-sleep restore:** Deep sleep clears volatile RGB RAM on the mouse. When the mouse wakes or reconnects (receiver `0x41` / `0x1D4B` events) or the receiver is re-plugged (OS hotplug), the daemon immediately re-applies the current battery colour. A macOS host sleep is also detected (wall-clock vs. monotonic drift) and forces a re-apply on the next event or fallback tick.
 - **Safety-net fallback:** A slow 10-minute timer (`--fallback-secs 600`) catches any dropped wireless broadcast.
-- **No flash wear & clean exit:** Writes RGB volatilely (RAM only) and releases any `0x8071` software-control lease back to firmware on `Ctrl+C` or `SIGTERM`.
-- **Tiny, auditable footprint:** ~2.5 MB stripped release binary linking only `IOKit`, `CoreFoundation`, `Foundation`, and `libSystem` on macOS (zero HTTP/TLS/mDNS/GUI/Accessibility frameworks — verifiable with `otool -L`).
+- **No flash wear & clean exit:** Writes RGB volatilely (RAM only) and releases any `0x8071` software-control lease back to firmware on `Ctrl+C` or `SIGTERM` (not with `--once`, which leaves the colour in place).
+- **Tiny, auditable footprint:** ~2.5 MB stripped release binary linking only `IOKit`, `CoreFoundation`, `Foundation`, `libobjc`, `libiconv`, and `libSystem` on macOS (zero HTTP/TLS/mDNS/GUI/Accessibility frameworks — verifiable with `otool -L`).
 
 ## Colour Curve
 
@@ -22,6 +22,7 @@ Tested on a **Logitech G305 X SUPERLIGHT** over its LIGHTSPEED receiver (`046d:c
 | `<= 10%` | Red | `#ff0000` |
 | Charging (`--charging battery`, default) | Live battery % gradient | climbs red → green |
 | Charging (`--charging cyan`) | Cyan (`#00b4ff`), green when full | `#00b4ff` / `#00ff00` |
+| Firmware charging fault | Magenta | `#ff00ff` |
 
 Percentages between stops are smoothly interpolated in RGB space, then scaled by `--brightness`.
 
@@ -61,12 +62,13 @@ cargo build --release
 | `--device <NAME>` | auto-detect | Case-insensitive device name substring (e.g. `g305`) |
 | `--brightness <0..=100>` | `100` | LED brightness percentage |
 | `--charging <battery\|cyan>` | `battery` | Follow battery % while charging, or show cyan |
-| `--fallback-secs <SECS>` | `600` | Slow safety-net reconciliation interval (seconds) |
+| `--fallback-secs <SECS>` | `600` | Slow safety-net reconciliation interval in seconds (min `5`) |
 | `--method <auto\|effects\|perkey\|perkeyv2>` | `auto` | Override HID++ lighting protocol path |
-| `--once` | `false` | Apply once and exit |
+| `--once` | `false` | Apply once and exit (keeps any `0x8071` software control so the colour stays) |
 | `--demo` | `false` | Sweep simulated battery states on the live device |
+| `--demo-step-ms <MS>` | `1500` | Delay between `--demo` steps (min `100`) |
 | `--dry-run` | `false` | Print computed colours without touching the LED |
-| `--print-plist <BINARY_PATH>` | — | Print a macOS LaunchAgent plist and exit |
+| `--print-plist <BINARY_PATH>` | — | Print a macOS LaunchAgent plist (forwarding `--device`, `--brightness`, `--charging`, `--method`, `--fallback-secs`) and exit |
 
 ## Install as a macOS Background Service (`LaunchAgent`)
 
@@ -84,7 +86,7 @@ This builds the release binary, installs it to `~/.local/bin/logi-battery-rgb`, 
    launchctl kickstart -k gui/$(id -u)/local.logi-battery-rgb
    ```
 
-Logs are written to `/tmp/logi-battery-rgb.log`.
+Logs are written to `~/Library/Logs/logi-battery-rgb.log`.
 
 To uninstall completely:
 

@@ -13,9 +13,9 @@ pub const FULL_GREEN: Rgb = Rgb::new(0x00, 0xff, 0x00);
 
 /// Discharging battery percentage stops `(percent, color)`, ascending.
 const GRADIENT_STOPS: [(u8, Rgb); 4] = [
-    (10, Rgb::new(0xff, 0x00, 0x00)), // <= 10%: red
-    (25, Rgb::new(0xff, 0x66, 0x00)), // 25%: orange
-    (55, Rgb::new(0xff, 0xdc, 0x00)), // 55%: yellow
+    (10, Rgb::new(0xff, 0x00, 0x00)),  // <= 10%: red
+    (25, Rgb::new(0xff, 0x66, 0x00)),  // 25%: orange
+    (55, Rgb::new(0xff, 0xdc, 0x00)),  // 55%: yellow
     (100, Rgb::new(0x00, 0xff, 0x00)), // 100%: green
 ];
 
@@ -34,9 +34,7 @@ pub fn color_for_battery(info: &BatteryInfo, charging: ChargingMode, brightness:
     let base = match info.status {
         BatteryStatus::Error => CHARGING_ERROR,
         BatteryStatus::Full => FULL_GREEN,
-        BatteryStatus::Charging | BatteryStatus::ChargingSlow
-            if charging == ChargingMode::Cyan =>
-        {
+        BatteryStatus::Charging | BatteryStatus::ChargingSlow if charging == ChargingMode::Cyan => {
             CHARGING_CYAN
         }
         BatteryStatus::Discharging

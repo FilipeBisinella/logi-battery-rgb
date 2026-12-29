@@ -8,10 +8,12 @@
 //!   (`0x1004` UnifiedBattery / `0x1000` BatteryStatus, `0x1D4B`
 //!   WirelessDeviceStatus, and receiver `0x41` connection events) plus OS
 //!   USB/Bluetooth hotplug, so idle CPU and radio traffic are effectively zero.
-//! - On wake-from-sleep, reconnect, or macOS host resume, always re-applies
-//!   the battery colour immediately because deep sleep clears volatile RGB RAM.
+//! - Deep sleep clears volatile RGB RAM on the mouse: on mouse wake/reconnect
+//!   or receiver hotplug, the daemon immediately re-applies the battery colour.
+//!   A macOS host sleep is detected via wall-clock vs. monotonic drift and
+//!   forces a re-apply on the next event or fallback tick.
 //! - A slow safety-net timer (default 10 minutes) catches any missed wireless
-//!   packet.
+//!   packet, and a bounded short retry handles transient probe misses.
 //! - On `SIGINT` / `SIGTERM`, cleanly hands any `0x8071` RGB software-control
 //!   lease back to firmware.
 
@@ -19,14 +21,16 @@ mod color;
 
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, ValueEnum};
 use futures_lite::StreamExt as _;
 use openlogi_core::color::Rgb;
 use openlogi_core::device::{BatteryInfo, BatteryLevel, BatteryStatus, DeviceInventory};
 use openlogi_hid::inventory::events::{HidppEventSource, event_channel};
 use openlogi_hid::write::{LightingWrite, RgbControlLease, release_rgb_control};
-use openlogi_hid::{ChannelRegistry, DeviceRoute, LightingMethod, SharedChannel, WeakSharedChannel};
+use openlogi_hid::{
+    ChannelRegistry, DeviceRoute, LightingMethod, SharedChannel, WeakSharedChannel,
+};
 use tracing::{debug, info, warn};
 
 use color::{ChargingMode, color_for_battery};
@@ -37,6 +41,15 @@ const WAKE_SETTLE: Duration = Duration::from_millis(150);
 const HOTPLUG_SETTLE: Duration = Duration::from_millis(400);
 /// Wall-vs-monotonic clock drift threshold indicating the Mac slept and woke.
 const HOST_WAKE_DRIFT: Duration = Duration::from_secs(10);
+/// Short repair interval when `Enumerator::retry_needed_last_tick()` reports
+/// a transient probe miss or retiring channel.
+const REPAIR_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Maximum consecutive fast repair retries before deferring to events/fallback.
+const MAX_REPAIR_RETRIES: u8 = 5;
+/// Attempts `--once` makes to wake/read a sleeping device before failing.
+const ONCE_ATTEMPTS: u8 = 4;
+/// Pause between `--once` attempts.
+const ONCE_RETRY_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum Method {
@@ -109,7 +122,11 @@ struct Cli {
     demo_step_ms: u64,
 
     /// Print a macOS LaunchAgent plist for the given binary path and exit.
-    #[arg(long, value_name = "BINARY_PATH")]
+    #[arg(
+        long,
+        value_name = "BINARY_PATH",
+        conflicts_with_all = ["once", "demo", "dry_run"]
+    )]
     print_plist: Option<String>,
 }
 
@@ -179,9 +196,32 @@ struct MatchedDevice {
     battery: Option<BatteryInfo>,
 }
 
-fn find_target(inventories: &[DeviceInventory], query: Option<&str>) -> Option<MatchedDevice> {
+/// Outcome of a single [`reconcile`] pass (used by `--once` for retries and
+/// exit status).
+enum ReconcileOutcome {
+    /// Colour was applied (or already up to date).
+    Synced,
+    /// Enumeration succeeded, but no matching online device was ready yet.
+    NotReady(String),
+    /// Enumeration or RGB write failed.
+    Failed(String),
+}
+
+/// Pick the target device from `inventories`.
+///
+/// When `query` is omitted (auto-detect), prefers an online device exposing
+/// both RGB lighting and a battery reading. If `active_route` is still online
+/// with RGB lighting but transiently reports `battery: None`, it is kept as
+/// the fallback match so an active `0x8071` lease is not dropped mid-session.
+fn find_target(
+    inventories: &[DeviceInventory],
+    query: Option<&str>,
+    active_route: Option<&DeviceRoute>,
+) -> Option<MatchedDevice> {
     let needle = query.map(str::to_lowercase);
     let mut fallback_named = None;
+    let mut auto_candidate = None;
+    let mut active_lighting_fallback = None;
 
     for inventory in inventories {
         for paired in inventory.paired.iter().filter(|p| p.online) {
@@ -206,17 +246,34 @@ fn find_target(inventories: &[DeviceInventory], query: Option<&str>) -> Option<M
                     }
                     fallback_named.get_or_insert(matched);
                 }
-            } else if has_lighting && paired.battery.is_some() {
-                return Some(MatchedDevice {
-                    name,
-                    route,
-                    battery: paired.battery.clone(),
-                });
+            } else if has_lighting {
+                let is_active = active_route.is_some_and(|active| *active == route);
+                if paired.battery.is_some() {
+                    let matched = MatchedDevice {
+                        name,
+                        route,
+                        battery: paired.battery.clone(),
+                    };
+                    if is_active {
+                        return Some(matched);
+                    }
+                    auto_candidate.get_or_insert(matched);
+                } else if is_active {
+                    active_lighting_fallback = Some(MatchedDevice {
+                        name,
+                        route,
+                        battery: None,
+                    });
+                }
             }
         }
     }
 
-    fallback_named
+    if needle.is_some() {
+        fallback_named
+    } else {
+        active_lighting_fallback.or(auto_candidate)
+    }
 }
 
 fn format_battery(info: &BatteryInfo) -> String {
@@ -247,10 +304,18 @@ async fn apply_rgb(
     Ok(())
 }
 
+fn is_route_online(inventories: &[DeviceInventory], route: &DeviceRoute) -> bool {
+    inventories.iter().any(|inventory| {
+        inventory.paired.iter().any(|paired| {
+            paired.online && DeviceRoute::for_slot(inventory, paired.slot).as_ref() == Some(route)
+        })
+    })
+}
+
 /// Reconcile inventory and sync the LED colour. When `force_write` is `true`
 /// (e.g., first attach, mouse wake from sleep, transport switch, or macOS wake),
-/// writes the RGB colour even if the battery percentage didn't change, because
-/// mouse deep sleep wipes volatile RAM.
+/// clears the cached colour so the LED is rewritten even if the battery
+/// percentage didn't change — and stays pending if this pass returns early.
 async fn reconcile(
     enumerator: &mut openlogi_hid::Enumerator,
     registry: &ChannelRegistry,
@@ -258,12 +323,16 @@ async fn reconcile(
     active: &mut Option<ActiveTarget>,
     force_write: bool,
     reason: &str,
-) {
+) -> ReconcileOutcome {
+    if force_write && let Some(target) = active.as_mut() {
+        target.last_color = None;
+    }
+
     let inventories = match enumerator.enumerate().await {
         Ok(inv) => inv,
         Err(err) => {
             warn!(reason, error = %err, "HID++ enumeration failed");
-            return;
+            return ReconcileOutcome::Failed(format!("HID++ enumeration failed: {err}"));
         }
     };
 
@@ -273,23 +342,38 @@ async fn reconcile(
         );
     }
 
-    let Some(matched) = find_target(&inventories, cli.device.as_deref()) else {
-        if let Some(prev) = active.take() {
+    let active_route = active.as_ref().map(|t| t.route.clone());
+    let Some(matched) = find_target(&inventories, cli.device.as_deref(), active_route.as_ref())
+    else {
+        if let Some(mut prev) = active.take() {
             info!(device = %prev.name, reason, "target device offline or disconnected");
+            // Only attempt an over-the-wire lease release if the device itself is
+            // still online. Behind a Lightspeed/Unifying receiver the receiver's
+            // HID++ channel stays open after the mouse sleeps or powers off, so
+            // attempting a write there would block for the 5s HID++ timeout.
+            if is_route_online(&inventories, &prev.route) {
+                prev.release_lease().await;
+            }
         } else {
             debug!(reason, "target device not currently online");
         }
-        return;
+        return ReconcileOutcome::NotReady(match &cli.device {
+            Some(name) => format!("no online device matching `{name}` found"),
+            None => "no online device with both battery and RGB lighting found".to_owned(),
+        });
     };
 
     let Some(shared) = registry.lookup(&matched.route) else {
         debug!(device = %matched.name, route = %matched.route, "no open channel in registry yet");
-        return;
+        return ReconcileOutcome::NotReady(format!("no open HID++ channel for {}", matched.name));
     };
 
     let Some(battery) = matched.battery else {
         debug!(device = %matched.name, "battery reading unavailable on this pass");
-        return;
+        return ReconcileOutcome::NotReady(format!(
+            "battery reading unavailable for {}",
+            matched.name
+        ));
     };
 
     let color = color_for_battery(&battery, cli.charging, cli.brightness);
@@ -303,7 +387,9 @@ async fn reconcile(
         .is_none_or(|cur| cur.last_color != Some(color));
 
     if is_new_connection {
-        if let Some(mut prev) = active.take() {
+        if let Some(mut prev) = active.take()
+            && is_route_online(&inventories, &prev.route)
+        {
             prev.release_lease().await;
         }
         *active = Some(ActiveTarget {
@@ -324,7 +410,7 @@ async fn reconcile(
             color = %color,
             "unchanged; skipping RGB write"
         );
-        return;
+        return ReconcileOutcome::Synced;
     }
 
     info!(
@@ -344,24 +430,56 @@ async fn reconcile(
             warn!(device = %target.name, error = %err, "RGB write failed");
             // Keep last_color cleared so the next event/fallback retries.
             target.last_color = None;
+            return ReconcileOutcome::Failed(format!(
+                "RGB write failed for {}: {err}",
+                target.name
+            ));
         } else {
             target.last_color = Some(color);
         }
     }
+    ReconcileOutcome::Synced
+}
+
+async fn run_once(
+    enumerator: &mut openlogi_hid::Enumerator,
+    registry: &ChannelRegistry,
+    cli: &Cli,
+) -> Result<()> {
+    let mut active: Option<ActiveTarget> = None;
+    let mut last_message = String::new();
+
+    for attempt in 1..=ONCE_ATTEMPTS {
+        match reconcile(enumerator, registry, cli, &mut active, true, "once").await {
+            ReconcileOutcome::Synced => return Ok(()),
+            ReconcileOutcome::NotReady(msg) => {
+                last_message = msg;
+                if attempt < ONCE_ATTEMPTS {
+                    debug!(attempt, "retrying one-shot probe after short delay");
+                    tokio::time::sleep(ONCE_RETRY_DELAY).await;
+                }
+            }
+            ReconcileOutcome::Failed(msg) => bail!("{msg}"),
+        }
+    }
+
+    bail!("{last_message}")
 }
 
 async fn run_demo(
     enumerator: &mut openlogi_hid::Enumerator,
     registry: &ChannelRegistry,
     cli: &Cli,
+    shutdown: &mut ShutdownSignal,
 ) -> Result<()> {
     let inventories = enumerator.enumerate().await.context("enumerate HID++")?;
-    let matched = find_target(&inventories, cli.device.as_deref()).ok_or_else(|| {
-        match &cli.device {
-            Some(name) => anyhow!("no online device matching `{name}` found"),
-            None => anyhow!("no online device with both battery and RGB lighting found"),
-        }
-    })?;
+    let matched =
+        find_target(&inventories, cli.device.as_deref(), None).ok_or_else(|| {
+            match &cli.device {
+                Some(name) => anyhow!("no online device matching `{name}` found"),
+                None => anyhow!("no online device with both battery and RGB lighting found"),
+            }
+        })?;
     let shared = registry
         .lookup(&matched.route)
         .ok_or_else(|| anyhow!("no open HID++ channel for {}", matched.name))?;
@@ -445,14 +563,19 @@ async fn run_demo(
     ];
 
     info!(device = %matched.name, step_ms = cli.demo_step_ms, "starting battery RGB demo");
+    let mut outcome = Ok(());
     for (label, reading) in steps {
         let color = color_for_battery(&reading, cli.charging, cli.brightness);
         println!("  [demo] {label:<18} -> #{color}");
-        if !cli.dry_run {
-            apply_rgb(&shared, method, color, &mut lease).await?;
+        if !cli.dry_run
+            && let Err(err) = apply_rgb(&shared, method, color, &mut lease).await
+        {
+            outcome = Err(err);
+            break;
         }
         tokio::select! {
-            _ = shutdown_signal() => {
+            biased;
+            () = shutdown.wait() => {
                 println!("demo interrupted");
                 break;
             }
@@ -461,35 +584,109 @@ async fn run_demo(
     }
 
     if let Some(lease) = lease {
-        let _ = release_rgb_control(&shared, lease, || true).await;
-        info!("released 0x8071 RGB control back to firmware");
+        match release_rgb_control(&shared, lease, || true).await {
+            Ok(()) => info!(device = %matched.name, "released 0x8071 RGB control back to firmware"),
+            Err(err) => {
+                warn!(device = %matched.name, error = %err, "could not release RGB control");
+            }
+        }
     }
-    Ok(())
+    outcome
 }
 
-async fn shutdown_signal() {
+/// Eagerly-registered `SIGINT`/`SIGTERM` listener so signals arriving during
+/// startup, HID++ writes, or `reconcile` are buffered rather than lost.
+struct ShutdownSignal {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(s) = &mut sigterm {
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignal {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                sigint: signal(SignalKind::interrupt()).ok(),
+                sigterm: signal(SignalKind::terminate()).ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            let sigint = async {
+                if let Some(s) = &mut self.sigint {
+                    s.recv().await;
+                } else {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            };
+            let sigterm = async {
+                if let Some(s) = &mut self.sigterm {
                     s.recv().await;
                 } else {
                     std::future::pending::<()>().await;
                 }
-            } => {}
+            };
+            tokio::select! {
+                () = sigint => {}
+                () = sigterm => {}
+            }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 
-fn render_launchagent_plist(binary_path: &str, cli: &Cli) -> String {
+/// The CLI spelling of a `ValueEnum` variant (e.g. `perkeyv2`).
+fn value_name(value: impl ValueEnum) -> String {
+    value
+        .to_possible_value()
+        .map_or_else(String::new, |v| v.get_name().to_owned())
+}
+
+/// Escape text for an XML `<string>` element.
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn default_log_path() -> String {
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map_or_else(
+            || "/tmp/logi-battery-rgb.log".to_owned(),
+            |home| {
+                format!(
+                    "{}/Library/Logs/logi-battery-rgb.log",
+                    home.trim_end_matches('/')
+                )
+            },
+        )
+}
+
+fn render_launchagent_plist(binary_path: &str, log_path: &str, cli: &Cli) -> String {
     let mut args = vec![binary_path.to_owned()];
     if let Some(device) = &cli.device {
         args.push("--device".to_owned());
@@ -498,17 +695,17 @@ fn render_launchagent_plist(binary_path: &str, cli: &Cli) -> String {
     args.push("--brightness".to_owned());
     args.push(cli.brightness.to_string());
     args.push("--charging".to_owned());
-    args.push(match cli.charging {
-        ChargingMode::Battery => "battery".to_owned(),
-        ChargingMode::Cyan => "cyan".to_owned(),
-    });
+    args.push(value_name(cli.charging));
+    args.push("--method".to_owned());
+    args.push(value_name(cli.method));
     args.push("--fallback-secs".to_owned());
     args.push(cli.fallback_secs.to_string());
 
     let arg_lines: String = args
         .iter()
-        .map(|arg| format!("        <string>{arg}</string>\n"))
+        .map(|arg| format!("        <string>{}</string>\n", xml_escape(arg)))
         .collect();
+    let escaped_log = xml_escape(log_path);
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -527,9 +724,9 @@ fn render_launchagent_plist(binary_path: &str, cli: &Cli) -> String {
     <key>ProcessType</key>
     <string>Background</string>
     <key>StandardOutPath</key>
-    <string>/tmp/logi-battery-rgb.log</string>
+    <string>{escaped_log}</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/logi-battery-rgb.log</string>
+    <string>{escaped_log}</string>
 </dict>
 </plist>
 "#
@@ -545,17 +742,21 @@ const fn is_wake_or_reconnect(source: HidppEventSource) -> bool {
     )
 }
 
-/// Whether a HID++ event is relevant to battery-driven RGB.
-const fn is_relevant_event(source: HidppEventSource) -> bool {
-    matches!(
-        source,
-        HidppEventSource::ReceiverConnection
-            | HidppEventSource::WirelessDeviceStatus
-            | HidppEventSource::UnifiedBattery
-            | HidppEventSource::BatteryStatus
-            | HidppEventSource::BatteryVoltage
-            | HidppEventSource::AdcMeasurement
-    )
+/// Schedule or clear the bounded short repair retry based on the latest
+/// enumerator pass.
+fn update_repair_retry(
+    enumerator: &openlogi_hid::Enumerator,
+    repair_deadline: &mut Option<tokio::time::Instant>,
+    repair_attempts: &mut u8,
+) {
+    if enumerator.retry_needed_last_tick() && *repair_attempts < MAX_REPAIR_RETRIES {
+        *repair_deadline = Some(tokio::time::Instant::now() + REPAIR_RETRY_DELAY);
+    } else {
+        *repair_deadline = None;
+        if !enumerator.retry_needed_last_tick() {
+            *repair_attempts = 0;
+        }
+    }
 }
 
 #[tokio::main]
@@ -563,7 +764,10 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     if let Some(binary_path) = &cli.print_plist {
-        print!("{}", render_launchagent_plist(binary_path, &cli));
+        print!(
+            "{}",
+            render_launchagent_plist(binary_path, &default_log_path(), &cli)
+        );
         return Ok(());
     }
 
@@ -583,6 +787,8 @@ async fn main() -> Result<()> {
         );
     }
 
+    let mut shutdown = ShutdownSignal::new();
+
     let registry = ChannelRegistry::default();
     let (event_tx, mut event_rx) = event_channel();
     let mut enumerator = openlogi_hid::host::enumerator()
@@ -590,15 +796,27 @@ async fn main() -> Result<()> {
         .with_event_notifier(event_tx);
 
     if cli.demo {
-        return run_demo(&mut enumerator, &registry, &cli).await;
+        return run_demo(&mut enumerator, &registry, &cli, &mut shutdown).await;
+    }
+
+    if cli.once {
+        return run_once(&mut enumerator, &registry, &cli).await;
     }
 
     let mut active: Option<ActiveTarget> = None;
-    reconcile(&mut enumerator, &registry, &cli, &mut active, true, "startup").await;
+    let mut repair_deadline: Option<tokio::time::Instant> = None;
+    let mut repair_attempts: u8 = 0;
 
-    if cli.once {
-        return Ok(());
-    }
+    let _ = reconcile(
+        &mut enumerator,
+        &registry,
+        &cli,
+        &mut active,
+        true,
+        "startup",
+    )
+    .await;
+    update_repair_retry(&enumerator, &mut repair_deadline, &mut repair_attempts);
 
     let mut hotplug = match openlogi_hid::watch_hotplug() {
         Ok(stream) => Some(stream),
@@ -625,16 +843,16 @@ async fn main() -> Result<()> {
 
     loop {
         tokio::select! {
-            () = shutdown_signal() => {
+            biased;
+            () = shutdown.wait() => {
                 info!("shutting down");
                 break;
             }
             Some(source) = event_rx.recv() => {
-                if !is_relevant_event(source) {
-                    debug!(?source, "ignoring unrelated HID++ event");
-                    continue;
-                }
-                let wake = is_wake_or_reconnect(source) || wake_detector.check_woke();
+                // Reconcile on any HID++ notification: the event channel has
+                // capacity 1, so reconciling even on a setting broadcast avoids
+                // dropping a battery/wake event coalesced behind it.
+                let wake = wake_detector.check_woke() || is_wake_or_reconnect(source);
                 if wake {
                     tokio::time::sleep(WAKE_SETTLE).await;
                 }
@@ -645,33 +863,52 @@ async fn main() -> Result<()> {
                         saw_wake = true;
                     }
                 }
-                reconcile(
+                repair_attempts = 0;
+                let _ = reconcile(
                     &mut enumerator,
                     &registry,
                     &cli,
                     &mut active,
                     saw_wake,
-                    if saw_wake { "hidpp-wake" } else { "hidpp-battery" },
+                    if saw_wake { "hidpp-wake" } else { "hidpp-event" },
                 ).await;
+                update_repair_retry(&enumerator, &mut repair_deadline, &mut repair_attempts);
             }
-            Some(event) = async {
+            event = async {
                 match &mut hotplug {
                     Some(stream) => stream.next().await,
                     None => std::future::pending().await,
                 }
+            } => match event {
+                Some(event) => {
+                    debug!(?event, "OS HID hotplug event");
+                    tokio::time::sleep(HOTPLUG_SETTLE).await;
+                    let _ = wake_detector.check_woke();
+                    repair_attempts = 0;
+                    let _ = reconcile(&mut enumerator, &registry, &cli, &mut active, true, "hotplug").await;
+                    update_repair_retry(&enumerator, &mut repair_deadline, &mut repair_attempts);
+                }
+                None => {
+                    warn!("OS HID hotplug stream ended; relying on HID++ events and fallback timer");
+                    hotplug = None;
+                }
+            },
+            () = async {
+                match repair_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
             } => {
-                debug!(?event, "OS HID hotplug event");
-                tokio::time::sleep(HOTPLUG_SETTLE).await;
-                let _ = wake_detector.check_woke();
-                reconcile(&mut enumerator, &registry, &cli, &mut active, true, "hotplug").await;
-            }
-            () = registry.dead_channel_reported() => {
-                debug!("dead HID++ channel reported; reconciling");
-                reconcile(&mut enumerator, &registry, &cli, &mut active, true, "dead-channel").await;
+                repair_deadline = None;
+                repair_attempts = repair_attempts.saturating_add(1);
+                let woke = wake_detector.check_woke();
+                let _ = reconcile(&mut enumerator, &registry, &cli, &mut active, woke, "repair-retry").await;
+                update_repair_retry(&enumerator, &mut repair_deadline, &mut repair_attempts);
             }
             _ = fallback_ticker.tick() => {
                 let woke = wake_detector.check_woke();
-                reconcile(
+                repair_attempts = 0;
+                let _ = reconcile(
                     &mut enumerator,
                     &registry,
                     &cli,
@@ -679,6 +916,7 @@ async fn main() -> Result<()> {
                     woke,
                     if woke { "host-wake" } else { "fallback" },
                 ).await;
+                update_repair_retry(&enumerator, &mut repair_deadline, &mut repair_attempts);
             }
         }
     }
@@ -687,4 +925,124 @@ async fn main() -> Result<()> {
         target.release_lease().await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+    use openlogi_core::device::{
+        BatteryInfo, BatteryLevel, BatteryStatus, Capabilities, DeviceInventory, DeviceKind,
+        PairedDevice, ReceiverInfo,
+    };
+    use openlogi_hid::DeviceRoute;
+
+    use super::{Cli, find_target, render_launchagent_plist};
+
+    fn sample_inventory(battery: Option<BatteryInfo>) -> (DeviceInventory, DeviceRoute) {
+        let inventory = DeviceInventory {
+            receiver: ReceiverInfo {
+                vendor_id: 0x046d,
+                product_id: 0xc547,
+                name: "Lightspeed Receiver".into(),
+                unique_id: Some("A64CFBD7".into()),
+            },
+            paired: vec![PairedDevice {
+                slot: 1,
+                kind: DeviceKind::Mouse,
+                codename: Some("G305 X SUPERLIGHT".into()),
+                wpid: Some(0x40bb),
+                online: true,
+                battery,
+                model_info: None,
+                capabilities: Some(Capabilities {
+                    lighting: true,
+                    ..Capabilities::default()
+                }),
+                hidpp10: false,
+                settings_revision: 0,
+            }],
+        };
+        let route = DeviceRoute::for_slot(&inventory, 1).expect("receiver slot route");
+        (inventory, route)
+    }
+
+    #[test]
+    fn plist_forwards_method_and_escapes_args_and_log_path() {
+        let cli = Cli::parse_from([
+            "logi-battery-rgb",
+            "--device",
+            "a&b<c>",
+            "--method",
+            "perkeyv2",
+        ]);
+        let plist = render_launchagent_plist("/bin/x", "/Users/a&b/Library/Logs/app.log", &cli);
+        assert!(plist.contains("<string>a&amp;b&lt;c&gt;</string>"));
+        assert!(plist.contains("<string>--method</string>\n        <string>perkeyv2</string>"));
+        assert!(plist.contains("<string>--charging</string>\n        <string>battery</string>"));
+        assert!(plist.contains("<string>/Users/a&amp;b/Library/Logs/app.log</string>"));
+    }
+
+    #[test]
+    fn print_plist_rejects_incompatible_mode_flags() {
+        assert!(
+            Cli::try_parse_from(["logi-battery-rgb", "--print-plist", "/bin/x", "--once"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["logi-battery-rgb", "--print-plist", "/bin/x", "--demo"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["logi-battery-rgb", "--print-plist", "/bin/x", "--dry-run"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn auto_detect_keeps_active_lighting_device_on_transient_missing_battery() {
+        let (inv_without_battery, route) = sample_inventory(None);
+        // Without an active route, do not latch onto a device with no battery reading.
+        assert!(find_target(std::slice::from_ref(&inv_without_battery), None, None).is_none());
+        // With an active route, keep matching it so the 0x8071 lease is not dropped.
+        let kept = find_target(&[inv_without_battery], None, Some(&route))
+            .expect("active lighting route should be retained");
+        assert_eq!(kept.route, route);
+        assert!(kept.battery.is_none());
+
+        // When battery is present, auto-detect selects it even without an active route.
+        let (inv_with_battery, _) = sample_inventory(Some(BatteryInfo {
+            percentage: Some(58),
+            level: BatteryLevel::Good,
+            status: BatteryStatus::Discharging,
+        }));
+        let found = find_target(&[inv_with_battery], None, None).expect("device with battery");
+        assert_eq!(found.route, route);
+        assert_eq!(found.battery.and_then(|b| b.percentage), Some(58));
+    }
+
+    #[test]
+    fn auto_detect_does_not_switch_to_second_device_on_transient_missing_battery() {
+        let (mut inv, active_route) = sample_inventory(None);
+        inv.paired.push(PairedDevice {
+            slot: 2,
+            kind: DeviceKind::Keyboard,
+            codename: Some("G915 TKL".into()),
+            wpid: Some(0x407c),
+            online: true,
+            battery: Some(BatteryInfo {
+                percentage: Some(90),
+                level: BatteryLevel::Full,
+                status: BatteryStatus::Discharging,
+            }),
+            model_info: None,
+            capabilities: Some(Capabilities {
+                lighting: true,
+                ..Capabilities::default()
+            }),
+            hidpp10: false,
+            settings_revision: 0,
+        });
+        let kept = find_target(&[inv], None, Some(&active_route))
+            .expect("active device should not be preempted by second device");
+        assert_eq!(kept.route, active_route);
+        assert!(kept.battery.is_none());
+    }
 }
