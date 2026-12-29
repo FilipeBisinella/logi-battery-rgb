@@ -68,7 +68,10 @@ cargo build --release
 | `--demo` | `false` | Sweep simulated battery states on the live device |
 | `--demo-step-ms <MS>` | `1500` | Delay between `--demo` steps (min `100`) |
 | `--dry-run` | `false` | Print computed colours without touching the LED |
-| `--print-plist <BINARY_PATH>` | — | Print a macOS LaunchAgent plist (forwarding `--device`, `--brightness`, `--charging`, `--method`, `--fallback-secs`) and exit |
+| `--log-file <PATH>` | stderr | Write structured logs to a size-rotated file instead of stderr |
+| `--log-max-kb <KIB>` | `1024` | Max log file size in KiB before rotation (`16`–`102400`) |
+| `--log-backups <N>` | `3` | Number of rotated backups to keep (`.1`..`.N`, `0`–`20`) |
+| `--print-plist <BINARY_PATH>` | — | Print a macOS LaunchAgent plist (forwarding `--device`, `--brightness`, `--charging`, `--method`, `--fallback-secs`, `--log-file`, `--log-max-kb`, `--log-backups`) and exit |
 
 ## Install as a macOS Background Service (`LaunchAgent`)
 
@@ -86,7 +89,7 @@ This builds the release binary, installs it to `~/.local/bin/logi-battery-rgb`, 
    launchctl kickstart -k gui/$(id -u)/local.logi-battery-rgb
    ```
 
-Logs are written to `~/Library/Logs/logi-battery-rgb.log`.
+Logs are written to `~/Library/Logs/logi-battery-rgb.log` with built-in size-based rotation (default **1 MiB** per file × **3** rotated backups = **4 MiB** hard cap; unexpected pre-init stderr/panics go to `~/Library/Logs/logi-battery-rgb-stderr.log`). You can watch live logs with `tail -F ~/Library/Logs/logi-battery-rgb.log`.
 
 To uninstall completely:
 

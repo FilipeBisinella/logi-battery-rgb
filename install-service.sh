@@ -57,7 +57,7 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH"
 
 echo ""
 echo "Installed and started local.logi-battery-rgb."
-echo "Logs: $LOG_DIR/logi-battery-rgb.log"
+echo "Logs: $LOG_DIR/logi-battery-rgb.log (auto-rotated, 1 MiB x 3 backups)"
 echo ""
 echo "One-time macOS permission step:"
 echo "  System Settings -> Privacy & Security -> Input Monitoring -> +"

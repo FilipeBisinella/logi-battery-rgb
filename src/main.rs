@@ -18,7 +18,9 @@
 //!   lease back to firmware.
 
 mod color;
+mod log;
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -34,6 +36,7 @@ use openlogi_hid::{
 use tracing::{debug, info, warn};
 
 use color::{ChargingMode, color_for_battery};
+use log::{DEFAULT_BACKUPS, DEFAULT_MAX_BYTES, RotatingFileWriter};
 
 /// Brief settle after a mouse radio wake before sending an RGB write.
 const WAKE_SETTLE: Duration = Duration::from_millis(150);
@@ -128,6 +131,27 @@ struct Cli {
         conflicts_with_all = ["once", "demo", "dry_run"]
     )]
     print_plist: Option<String>,
+
+    /// Write structured logs to this file with built-in size-based rotation
+    /// instead of stderr.
+    #[arg(long, value_name = "PATH")]
+    log_file: Option<PathBuf>,
+
+    /// Maximum size of each log file in KiB before rotating (used with `--log-file`).
+    #[arg(
+        long,
+        default_value_t = (DEFAULT_MAX_BYTES / 1024) as u32,
+        value_parser = clap::value_parser!(u32).range(16..=102_400)
+    )]
+    log_max_kb: u32,
+
+    /// Number of rotated log backups to keep (`.1` .. `.N`, used with `--log-file`).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_BACKUPS as u8,
+        value_parser = clap::value_parser!(u8).range(0..=20)
+    )]
+    log_backups: u8,
 }
 
 /// Tracks wall-clock vs monotonic-clock drift to detect macOS sleep/wake
@@ -686,7 +710,21 @@ fn default_log_path() -> String {
         )
 }
 
-fn render_launchagent_plist(binary_path: &str, log_path: &str, cli: &Cli) -> String {
+fn stderr_log_path(log_path: &str) -> String {
+    if let Some(stem) = log_path.strip_suffix(".log") {
+        format!("{stem}-stderr.log")
+    } else {
+        format!("{log_path}.stderr")
+    }
+}
+
+fn render_launchagent_plist(binary_path: &str, default_log: &str, cli: &Cli) -> String {
+    let log_path = cli
+        .log_file
+        .as_deref()
+        .map_or_else(|| default_log.to_owned(), |p| p.display().to_string());
+    let stderr_path = stderr_log_path(&log_path);
+
     let mut args = vec![binary_path.to_owned()];
     if let Some(device) = &cli.device {
         args.push("--device".to_owned());
@@ -700,12 +738,18 @@ fn render_launchagent_plist(binary_path: &str, log_path: &str, cli: &Cli) -> Str
     args.push(value_name(cli.method));
     args.push("--fallback-secs".to_owned());
     args.push(cli.fallback_secs.to_string());
+    args.push("--log-file".to_owned());
+    args.push(log_path);
+    args.push("--log-max-kb".to_owned());
+    args.push(cli.log_max_kb.to_string());
+    args.push("--log-backups".to_owned());
+    args.push(cli.log_backups.to_string());
 
     let arg_lines: String = args
         .iter()
         .map(|arg| format!("        <string>{}</string>\n", xml_escape(arg)))
         .collect();
-    let escaped_log = xml_escape(log_path);
+    let escaped_stderr = xml_escape(&stderr_path);
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -724,9 +768,9 @@ fn render_launchagent_plist(binary_path: &str, log_path: &str, cli: &Cli) -> Str
     <key>ProcessType</key>
     <string>Background</string>
     <key>StandardOutPath</key>
-    <string>{escaped_log}</string>
+    <string>{escaped_stderr}</string>
     <key>StandardErrorPath</key>
-    <string>{escaped_log}</string>
+    <string>{escaped_stderr}</string>
 </dict>
 </plist>
 "#
@@ -771,13 +815,26 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    if let Some(log_path) = &cli.log_file {
+        let max_bytes = u64::from(cli.log_max_kb) * 1024;
+        let writer =
+            RotatingFileWriter::open(log_path.clone(), max_bytes, usize::from(cli.log_backups))
+                .with_context(|| format!("open rotating log file {}", log_path.display()))?;
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_target(false)
+            .with_ansi(false)
+            .with_writer(writer)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_target(false)
+            .init();
+    }
 
     #[cfg(target_os = "macos")]
     if !openlogi_hid::permissions::has_access() {
@@ -974,12 +1031,21 @@ mod tests {
             "a&b<c>",
             "--method",
             "perkeyv2",
+            "--log-max-kb",
+            "512",
+            "--log-backups",
+            "4",
         ]);
         let plist = render_launchagent_plist("/bin/x", "/Users/a&b/Library/Logs/app.log", &cli);
         assert!(plist.contains("<string>a&amp;b&lt;c&gt;</string>"));
         assert!(plist.contains("<string>--method</string>\n        <string>perkeyv2</string>"));
         assert!(plist.contains("<string>--charging</string>\n        <string>battery</string>"));
-        assert!(plist.contains("<string>/Users/a&amp;b/Library/Logs/app.log</string>"));
+        assert!(plist.contains(
+            "<string>--log-file</string>\n        <string>/Users/a&amp;b/Library/Logs/app.log</string>"
+        ));
+        assert!(plist.contains("<string>--log-max-kb</string>\n        <string>512</string>"));
+        assert!(plist.contains("<string>--log-backups</string>\n        <string>4</string>"));
+        assert!(plist.contains("<string>/Users/a&amp;b/Library/Logs/app-stderr.log</string>"));
     }
 
     #[test]
