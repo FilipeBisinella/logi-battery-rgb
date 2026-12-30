@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: macOS Universal (.dmg)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build arm64 and x86_64 release binaries
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+
+      - name: Create universal binary and drag-and-drop .dmg
+        run: |
+          mkdir -p target/universal
+          lipo -create \
+            target/aarch64-apple-darwin/release/logi-battery-rgb \
+            target/x86_64-apple-darwin/release/logi-battery-rgb \
+            -output target/universal/logi-battery-rgb
+          TAG="${GITHUB_REF_NAME:-dev}"
+          chmod +x scripts/package-macos.sh
+          ./scripts/package-macos.sh \
+            --binary target/universal/logi-battery-rgb \
+            --out-dir dist \
+            --dmg-name "Logi-Battery-RGB-${TAG}-macos-universal.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/*.dmg
+
+  build-windows:
+    name: Windows x86_64 (.exe & .zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --locked --release
+
+      - name: Package Windows release artifacts
+        shell: pwsh
+        run: |
+          $Tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { 'dev' }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $Stage = New-Item -ItemType Directory -Force -Path "dist\stage"
+          Copy-Item "target\release\logi-battery-rgb.exe" "$Stage\Logi Battery RGB.exe"
+          Copy-Item "README.md" "$Stage\README.md"
+          Copy-Item "LICENSE-MIT" "$Stage\LICENSE-MIT"
+          Copy-Item "LICENSE-APACHE" "$Stage\LICENSE-APACHE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "$Stage\THIRD_PARTY_NOTICES.md"
+          Compress-Archive -Path "$Stage\*" -DestinationPath "dist\Logi-Battery-RGB-${Tag}-windows-x86_64.zip" -Force
+          Copy-Item "target\release\logi-battery-rgb.exe" "dist\Logi-Battery-RGB-${Tag}-windows-x86_64.exe"
+          Remove-Item -Recurse -Force $Stage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: |
+            dist/*.zip
+            dist/*.exe
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

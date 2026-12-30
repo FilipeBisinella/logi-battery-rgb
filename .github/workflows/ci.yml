@@ -35,9 +35,8 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release
 
-      - name: Validate macOS installer scripts and LaunchAgent plist
+      - name: Verify macOS app bundle & DMG packager
         if: runner.os == 'macOS'
         run: |
-          bash -n install-service.sh
-          bash -n uninstall-service.sh
-          ./target/release/logi-battery-rgb --print-plist "/Applications/Logi Battery RGB.app/Contents/MacOS/logi-battery-rgb" | plutil -lint -
+          bash -n scripts/package-macos.sh
+          ./scripts/package-macos.sh --binary target/release/logi-battery-rgb --no-dmg

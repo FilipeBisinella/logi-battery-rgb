@@ -29,12 +29,18 @@ pub struct TraySnapshot {
     pub color: Option<Rgb>,
     pub eta_label: String,
     pub config: AppConfig,
+    pub launch_at_login: bool,
+    pub launch_at_login_supported: bool,
     pub quit: bool,
 }
 
 impl TraySnapshot {
     #[must_use]
-    pub fn initial(config: AppConfig) -> Self {
+    pub fn initial(
+        config: AppConfig,
+        launch_at_login: bool,
+        launch_at_login_supported: bool,
+    ) -> Self {
         Self {
             device_name: None,
             online: false,
@@ -42,6 +48,8 @@ impl TraySnapshot {
             color: None,
             eta_label: "Waiting for device…".to_owned(),
             config,
+            launch_at_login,
+            launch_at_login_supported,
             quit: false,
         }
     }
@@ -53,6 +61,7 @@ pub enum AppCommand {
     SetDisplayMode(TrayDisplayMode),
     SetBrightness(u8),
     SetChargingMode(ChargingMode),
+    ToggleLaunchAtLogin,
     SetTrayVisible(bool),
     OpenLogFile,
     OpenConfigFile,
@@ -108,6 +117,7 @@ struct TrayUi {
     brightness_items: Vec<(u8, CheckMenuItem)>,
     charging_battery: CheckMenuItem,
     charging_cyan: CheckMenuItem,
+    launch_at_login_item: CheckMenuItem,
     /// Track last rendered icon inputs so we don't reallocate icons unnecessarily.
     last_icon_key: Option<IconCacheKey>,
     last_visible: Option<bool>,
@@ -207,11 +217,25 @@ impl TrayUi {
 
         menu.append(&PredefinedMenuItem::separator())?;
 
+        let id_launch_login = MenuId::new("launch_at_login");
         let id_open_log = MenuId::new("open_log");
         let id_open_cfg = MenuId::new("open_config");
         let id_hide = MenuId::new("hide_tray");
         let id_quit = MenuId::new("quit");
 
+        let login_label = if initial.launch_at_login_supported {
+            "Launch at Login"
+        } else {
+            "Launch at Login (open .app)"
+        };
+        let launch_at_login_item = CheckMenuItem::with_id(
+            id_launch_login.clone(),
+            login_label,
+            initial.launch_at_login_supported,
+            initial.launch_at_login,
+            None,
+        );
+        menu.append(&launch_at_login_item)?;
         menu.append(&MenuItem::with_id(
             id_open_log.clone(),
             "Open Log File",
@@ -249,6 +273,8 @@ impl TrayUi {
                 Some(AppCommand::SetChargingMode(ChargingMode::Battery))
             } else if event.id == id_charge_cyan {
                 Some(AppCommand::SetChargingMode(ChargingMode::Cyan))
+            } else if event.id == id_launch_login {
+                Some(AppCommand::ToggleLaunchAtLogin)
             } else if event.id == id_open_log {
                 Some(AppCommand::OpenLogFile)
             } else if event.id == id_open_cfg {
@@ -290,6 +316,7 @@ impl TrayUi {
             brightness_items,
             charging_battery,
             charging_cyan,
+            launch_at_login_item,
             last_icon_key: None,
             last_visible: None,
         };
@@ -344,6 +371,7 @@ impl TrayUi {
             .set_checked(snap.config.charging == ChargingMode::Battery);
         self.charging_cyan
             .set_checked(snap.config.charging == ChargingMode::Cyan);
+        self.launch_at_login_item.set_checked(snap.launch_at_login);
 
         // 3. Update tooltip (visible on hover on Windows and macOS).
         let tooltip = format!("{status_line}\n{}", snap.eta_label);

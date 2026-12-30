@@ -23,6 +23,7 @@
 //! - On Quit / `SIGINT` / `SIGTERM`, cleanly hands any `0x8071` RGB
 //!   software-control lease back to firmware.
 
+mod autostart;
 mod color;
 mod config;
 mod eta;
@@ -135,19 +136,19 @@ struct Cli {
     no_tray: bool,
 
     /// Tell the running instance to show its menu bar / tray icon and exit.
-    #[arg(long, conflicts_with_all = ["hide_tray", "toggle_tray", "quit_running", "once", "demo", "print_plist"])]
+    #[arg(long, conflicts_with_all = ["hide_tray", "toggle_tray", "quit_running", "once", "demo"])]
     show_tray: bool,
 
     /// Tell the running instance to hide its menu bar / tray icon and exit.
-    #[arg(long, conflicts_with_all = ["show_tray", "toggle_tray", "quit_running", "once", "demo", "print_plist"])]
+    #[arg(long, conflicts_with_all = ["show_tray", "toggle_tray", "quit_running", "once", "demo"])]
     hide_tray: bool,
 
     /// Tell the running instance to toggle its menu bar / tray icon and exit.
-    #[arg(long, conflicts_with_all = ["show_tray", "hide_tray", "quit_running", "once", "demo", "print_plist"])]
+    #[arg(long, conflicts_with_all = ["show_tray", "hide_tray", "quit_running", "once", "demo"])]
     toggle_tray: bool,
 
     /// Ask the running instance to shut down cleanly and exit.
-    #[arg(long, conflicts_with_all = ["show_tray", "hide_tray", "toggle_tray", "once", "demo", "print_plist"])]
+    #[arg(long, conflicts_with_all = ["show_tray", "hide_tray", "toggle_tray", "once", "demo"])]
     quit_running: bool,
 
     /// Read battery once, set the LED colour once, and exit without releasing
@@ -167,14 +168,6 @@ struct Cli {
     /// Delay between `--demo` steps, in milliseconds.
     #[arg(long, default_value_t = 1500, value_parser = clap::value_parser!(u64).range(100..))]
     demo_step_ms: u64,
-
-    /// Print a macOS LaunchAgent plist for the given binary path and exit.
-    #[arg(
-        long,
-        value_name = "BINARY_PATH",
-        conflicts_with_all = ["once", "demo", "dry_run", "show_tray", "hide_tray", "toggle_tray", "quit_running"]
-    )]
-    print_plist: Option<String>,
 
     /// Write structured logs to this file with built-in size-based rotation
     /// instead of stderr.
@@ -322,6 +315,8 @@ struct DaemonState {
     active: Option<ActiveTarget>,
     last_known_name: Option<String>,
     eta: EtaTracker,
+    launch_at_login: bool,
+    launch_at_login_supported: bool,
     tray: Option<TrayHandle>,
 }
 
@@ -350,6 +345,8 @@ impl DaemonState {
                     color: icon_color,
                     eta_label,
                     config: self.config.clone(),
+                    launch_at_login: self.launch_at_login,
+                    launch_at_login_supported: self.launch_at_login_supported,
                     quit: false,
                 }
             }
@@ -364,6 +361,8 @@ impl DaemonState {
                     "Waiting for device…".to_owned()
                 },
                 config: self.config.clone(),
+                launch_at_login: self.launch_at_login,
+                launch_at_login_supported: self.launch_at_login_supported,
                 quit: false,
             },
         };
@@ -887,123 +886,6 @@ impl ShutdownSignal {
     }
 }
 
-/// The CLI spelling of a `ValueEnum` variant (e.g. `perkeyv2`).
-fn value_name(value: impl ValueEnum) -> String {
-    value
-        .to_possible_value()
-        .map_or_else(String::new, |v| v.get_name().to_owned())
-}
-
-/// Escape text for an XML `<string>` element.
-fn xml_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn stderr_log_path(log_path: &str) -> String {
-    if let Some(stem) = log_path.strip_suffix(".log") {
-        format!("{stem}-stderr.log")
-    } else {
-        format!("{log_path}.stderr")
-    }
-}
-
-fn render_launchagent_plist(binary_path: &str, default_log: &str, cli: &Cli) -> String {
-    let log_path = cli
-        .log_file
-        .as_deref()
-        .map_or_else(|| default_log.to_owned(), |p| p.display().to_string());
-    let stderr_path = stderr_log_path(&log_path);
-
-    let mut args = vec![binary_path.to_owned()];
-    if let Some(device) = &cli.device {
-        args.push("--device".to_owned());
-        args.push(device.clone());
-    }
-    if let Some(brightness) = cli.brightness {
-        args.push("--brightness".to_owned());
-        args.push(brightness.to_string());
-    }
-    if let Some(charging) = cli.charging {
-        args.push("--charging".to_owned());
-        args.push(value_name(charging));
-    }
-    if let Some(tray_display) = cli.tray_display {
-        args.push("--tray-display".to_owned());
-        args.push(value_name(tray_display));
-    }
-    if !matches!(cli.method, Method::Auto) {
-        args.push("--method".to_owned());
-        args.push(value_name(cli.method));
-    }
-    if let Some(fallback_secs) = cli.fallback_secs {
-        args.push("--fallback-secs".to_owned());
-        args.push(fallback_secs.to_string());
-    }
-    if cli.no_tray {
-        args.push("--no-tray".to_owned());
-    }
-    args.push("--log-file".to_owned());
-    args.push(log_path);
-    if let Some(log_max_kb) = cli.log_max_kb {
-        args.push("--log-max-kb".to_owned());
-        args.push(log_max_kb.to_string());
-    }
-    if let Some(log_backups) = cli.log_backups {
-        args.push("--log-backups".to_owned());
-        args.push(log_backups.to_string());
-    }
-
-    let arg_lines: String = args
-        .iter()
-        .map(|arg| format!("        <string>{}</string>\n", xml_escape(arg)))
-        .collect();
-    let escaped_stderr = xml_escape(&stderr_path);
-    let process_type = if cli.no_tray {
-        "Background"
-    } else {
-        "Interactive"
-    };
-
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>local.logi-battery-rgb</string>
-    <key>ProgramArguments</key>
-    <array>
-{arg_lines}    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <dict>
-        <key>SuccessfulExit</key>
-        <false/>
-    </dict>
-    <key>ProcessType</key>
-    <string>{process_type}</string>
-    <key>StandardOutPath</key>
-    <string>{escaped_stderr}</string>
-    <key>StandardErrorPath</key>
-    <string>{escaped_stderr}</string>
-</dict>
-</plist>
-"#
-    )
-}
-
 /// Whether a HID++ event implies the device may have slept/reconnected and
 /// therefore wiped its volatile RGB RAM.
 const fn is_wake_or_reconnect(source: HidppEventSource) -> bool {
@@ -1157,6 +1039,20 @@ async fn run_daemon(
                         state.save_config();
                         apply_current_config_live(&mut state).await;
                     }
+                    AppCommand::ToggleLaunchAtLogin => {
+                        let target = !state.launch_at_login;
+                        match autostart::set_enabled(target) {
+                            Ok(()) => {
+                                state.launch_at_login = autostart::is_enabled();
+                                info!(enabled = state.launch_at_login, "updated Launch at Login");
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "failed to update Launch at Login");
+                                state.launch_at_login = autostart::is_enabled();
+                            }
+                        }
+                        state.publish_tray();
+                    }
                     AppCommand::SetTrayVisible(visible) => {
                         state.config.tray_visible = visible;
                         state.save_config();
@@ -1285,18 +1181,6 @@ fn main() -> Result<()> {
     attach_parent_console_if_cli();
     let cli = Cli::parse();
 
-    if let Some(binary_path) = &cli.print_plist {
-        print!(
-            "{}",
-            render_launchagent_plist(
-                binary_path,
-                &config::default_log_path().display().to_string(),
-                &cli
-            )
-        );
-        return Ok(());
-    }
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1374,6 +1258,8 @@ fn main() -> Result<()> {
             active: None,
             last_known_name: None,
             eta: EtaTracker::new(StatsStore::load(&stats_path)),
+            launch_at_login: false,
+            launch_at_login_supported: false,
             tray: None,
         };
         return rt.block_on(async {
@@ -1410,6 +1296,8 @@ fn main() -> Result<()> {
             active: None,
             last_known_name: None,
             eta: EtaTracker::new(StatsStore::load(&stats_path)),
+            launch_at_login: false,
+            launch_at_login_supported: false,
             tray: None,
         };
         return rt.block_on(run_daemon(state, app_cmd_rx, ipc_cmd_rx, ipc_guard));
@@ -1417,7 +1305,13 @@ fn main() -> Result<()> {
 
     // Native tray mode: main thread runs the OS event loop; background thread
     // drives Tokio + HID++ + IPC.
-    let initial_snapshot = TraySnapshot::initial(app_config.clone());
+    let launch_at_login_supported = autostart::is_supported();
+    let launch_at_login = autostart::is_enabled();
+    let initial_snapshot = TraySnapshot::initial(
+        app_config.clone(),
+        launch_at_login,
+        launch_at_login_supported,
+    );
     let method: LightingMethod = cli.method.into();
     let dry_run = cli.dry_run;
     let mut worker_handle: Option<std::thread::JoinHandle<()>> = None;
@@ -1433,6 +1327,8 @@ fn main() -> Result<()> {
             active: None,
             last_known_name: None,
             eta: EtaTracker::new(StatsStore::load(&stats_path)),
+            launch_at_login,
+            launch_at_login_supported,
             tray: Some(tray_handle),
         };
         let handle = std::thread::Builder::new()
@@ -1457,14 +1353,13 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser as _;
     use openlogi_core::device::{
         BatteryInfo, BatteryLevel, BatteryStatus, Capabilities, DeviceInventory, DeviceKind,
         PairedDevice, ReceiverInfo,
     };
     use openlogi_hid::DeviceRoute;
 
-    use super::{Cli, find_target, render_launchagent_plist};
+    use super::find_target;
 
     fn sample_inventory(battery: Option<BatteryInfo>) -> (DeviceInventory, DeviceRoute) {
         let inventory = DeviceInventory {
@@ -1492,72 +1387,6 @@ mod tests {
         };
         let route = DeviceRoute::for_slot(&inventory, 1).expect("receiver slot route");
         (inventory, route)
-    }
-
-    #[test]
-    fn plist_forwards_explicit_overrides_and_escapes_args_and_log_path() {
-        let cli = Cli::parse_from([
-            "logi-battery-rgb",
-            "--device",
-            "a&b<c>",
-            "--method",
-            "perkeyv2",
-            "--tray-display",
-            "icon-only",
-            "--log-max-kb",
-            "512",
-            "--log-backups",
-            "4",
-        ]);
-        let plist = render_launchagent_plist("/bin/x", "/Users/a&b/Library/Logs/app.log", &cli);
-        assert!(plist.contains("<string>a&amp;b&lt;c&gt;</string>"));
-        assert!(plist.contains("<string>--method</string>\n        <string>perkeyv2</string>"));
-        assert!(
-            plist.contains("<string>--tray-display</string>\n        <string>icon-only</string>")
-        );
-        assert!(plist.contains(
-            "<string>--log-file</string>\n        <string>/Users/a&amp;b/Library/Logs/app.log</string>"
-        ));
-        assert!(plist.contains("<string>--log-max-kb</string>\n        <string>512</string>"));
-        assert!(plist.contains("<string>--log-backups</string>\n        <string>4</string>"));
-        assert!(plist.contains("<string>/Users/a&amp;b/Library/Logs/app-stderr.log</string>"));
-    }
-
-    #[test]
-    fn plist_with_no_overrides_defers_preferences_to_config_toml() {
-        let cli = Cli::parse_from(["logi-battery-rgb", "--print-plist", "/bin/x"]);
-        let plist = render_launchagent_plist("/bin/x", "/Users/u/Library/Logs/app.log", &cli);
-        assert!(!plist.contains("--brightness"));
-        assert!(!plist.contains("--charging"));
-        assert!(!plist.contains("--tray-display"));
-        assert!(plist.contains("<string>--log-file</string>"));
-        assert!(plist.contains("<key>SuccessfulExit</key>\n        <false/>"));
-        assert!(plist.contains("<string>Interactive</string>"));
-
-        let cli_headless =
-            Cli::parse_from(["logi-battery-rgb", "--print-plist", "/bin/x", "--no-tray"]);
-        let plist_headless =
-            render_launchagent_plist("/bin/x", "/Users/u/Library/Logs/app.log", &cli_headless);
-        assert!(plist_headless.contains("<string>--no-tray</string>"));
-        assert!(plist_headless.contains("<string>Background</string>"));
-    }
-
-    #[test]
-    fn print_plist_rejects_incompatible_mode_flags() {
-        assert!(
-            Cli::try_parse_from(["logi-battery-rgb", "--print-plist", "/bin/x", "--once"]).is_err()
-        );
-        assert!(
-            Cli::try_parse_from(["logi-battery-rgb", "--print-plist", "/bin/x", "--demo"]).is_err()
-        );
-        assert!(
-            Cli::try_parse_from(["logi-battery-rgb", "--print-plist", "/bin/x", "--dry-run"])
-                .is_err()
-        );
-        assert!(
-            Cli::try_parse_from(["logi-battery-rgb", "--print-plist", "/bin/x", "--show-tray"])
-                .is_err()
-        );
     }
 
     #[test]
