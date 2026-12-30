@@ -60,8 +60,21 @@ if [ ! -f "$BINARY_PATH" ]; then
 fi
 
 mkdir -p "$OUT_DIR"
-APP_BUNDLE="$OUT_DIR/Logi Battery RGB.app"
-rm -rf "$APP_BUNDLE"
+STAGING=""
+cleanup() {
+    if [ -n "$STAGING" ] && [ -d "$STAGING" ]; then
+        rm -rf "$STAGING"
+    fi
+}
+trap cleanup EXIT
+
+if [ "$MAKE_DMG" -eq 1 ]; then
+    STAGING="$(mktemp -d "${TMPDIR:-/tmp}/logi-battery-rgb-dmg.XXXXXX")"
+    APP_BUNDLE="$STAGING/Logi Battery RGB.app"
+else
+    APP_BUNDLE="$OUT_DIR/Logi Battery RGB.app"
+    rm -rf "$APP_BUNDLE"
+fi
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 cp "$BINARY_PATH" "$APP_BUNDLE/Contents/MacOS/logi-battery-rgb"
@@ -115,10 +128,6 @@ echo "==> Built app bundle: $APP_BUNDLE"
 
 if [ "$MAKE_DMG" -eq 1 ]; then
     DMG_PATH="$OUT_DIR/$DMG_NAME"
-    STAGING="$(mktemp -d "${TMPDIR:-/tmp}/logi-battery-rgb-dmg.XXXXXX")"
-    trap 'rm -rf "$STAGING"' EXIT
-
-    cp -R "$APP_BUNDLE" "$STAGING/Logi Battery RGB.app"
     ln -s /Applications "$STAGING/Applications"
 
     echo "==> Creating drag-and-drop DMG at $DMG_PATH..."
