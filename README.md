@@ -2,7 +2,7 @@
 
 A minimal, standalone, event-driven menu bar (macOS) and system tray (Windows) app that maps a Logitech HID++ RGB mouse's live battery percentage to its LED colour — with **no Logitech G HUB**, **no OpenLogi runtime**, **no networking**, and **no Accessibility / Camera permissions**.
 
-Tested on a **Logitech G305 X SUPERLIGHT** over its LIGHTSPEED receiver (`046d:c547`), and compatible with Logitech HID++ 2.0 devices exposing battery (`0x1004` / `0x1000` / `0x1001` / `0x1F20`) and RGB lighting (`0x8070` / `0x8071` / `0x8081` / `0x8080`) features.
+Tested on macOS with a **Logitech G305 X SUPERLIGHT** over its LIGHTSPEED receiver (`046d:c547`), and compatible with Logitech HID++ 2.0 devices exposing battery (`0x1004` / `0x1000` / `0x1001` / `0x1F20`) and RGB lighting (`0x8070` / `0x8071` / `0x8081` / `0x8080`) features. **Windows support compiles and passes CI tests, but has not yet been tested on real Windows hardware.**
 
 ## Features
 
@@ -37,7 +37,7 @@ Percentages between stops are smoothly interpolated in RGB space, then scaled by
 
 ### macOS (macOS 13+, Apple Silicon & Intel)
 
-1. Download **`Logi-Battery-RGB-*-macos-universal.dmg`** from [GitHub Releases](https://github.com/FilipeBisinella/logi-battery-rgb/releases) (or build one locally below).
+1. Download **`Logi-Battery-RGB-*-macos-universal.dmg`** from [GitHub Releases](https://github.com/FilipeBisinella/logi-battery-rgb/releases) (or build locally from source with `./scripts/package-macos.sh`, requires **Rust 1.99+**).
 2. Open the `.dmg` and drag **Logi Battery RGB.app** into **Applications**.
 3. Open **Logi Battery RGB** from Applications or Spotlight, then enable **Launch at Login** in its menu bar dropdown.
 
@@ -56,10 +56,18 @@ Percentages between stops are smoothly interpolated in RGB space, then scaled by
 
 To uninstall on macOS, disable **Launch at Login** (or remove it from **System Settings → General → Login Items**), quit the app, and drag **Logi Battery RGB.app** to the Trash.
 
-### Windows (Windows 10 / 11)
+### Windows (Windows 10 / 11 — Untested)
 
-1. Download **`Logi-Battery-RGB-*-windows-x86_64.exe`** (or `.zip`) from [GitHub Releases](https://github.com/FilipeBisinella/logi-battery-rgb/releases).
-2. Place it wherever you keep standalone utilities (e.g. `%LOCALAPPDATA%\Programs\Logi Battery RGB.exe`) and double-click it — no console window flashes, and no admin rights are required.
+> [!WARNING]
+> **Windows support is currently untested on real hardware.** It compiles cleanly and passes unit tests + `clippy` on `windows-latest` CI, but HID++ hardware interaction, tray rendering, and Named Pipe IPC have not been verified on a physical Windows machine yet. Prebuilt Windows release binaries are skipped until tested.
+
+1. Build the standalone release binary from source (requires **Rust 1.99+**):
+   ```powershell
+   git clone https://github.com/FilipeBisinella/logi-battery-rgb.git
+   cd logi-battery-rgb
+   cargo build --release
+   ```
+2. Copy `target\release\logi-battery-rgb.exe` wherever you keep standalone utilities (e.g. `%LOCALAPPDATA%\Programs\Logi Battery RGB.exe`) and double-click it — no console window flashes, and no admin rights are required.
 3. Click the tray icon and enable **Launch at Login** to start automatically with Windows.
 
 **Files (Windows):**
@@ -69,22 +77,7 @@ To uninstall on macOS, disable **Launch at Login** (or remove it from **System S
 
 To uninstall on Windows, uncheck **Launch at Login**, click **Quit Logi Battery RGB**, and delete the `.exe`.
 
-## Build from Source
-
-Requires **Rust 1.99+** (`rustup update stable`).
-
-```bash
-git clone https://github.com/FilipeBisinella/logi-battery-rgb.git
-cd logi-battery-rgb
-
-# macOS: build Logi Battery RGB.app and drag-and-drop Logi-Battery-RGB.dmg into ./dist/
-./scripts/package-macos.sh
-
-# Windows / cross-platform standalone binary:
-cargo build --release
-```
-
-### CLI & Foreground Usage
+## CLI & Foreground Usage
 
 When invoked with CLI flags (including on Windows, where it attaches to the parent terminal), you can run one-shot previews or control a running instance:
 
