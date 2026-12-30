@@ -1,13 +1,13 @@
 [package]
 name = "logi-battery-rgb"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-description = "Minimal standalone event-driven daemon that maps a Logitech HID++ RGB mouse's battery level to its LED colour."
+description = "Minimal standalone event-driven tray app and daemon that maps a Logitech HID++ RGB mouse's battery level to its LED colour."
 repository = "https://github.com/FilipeBisinella/logi-battery-rgb"
 readme = "README.md"
-keywords = ["logitech", "hidpp", "rgb", "battery", "macos"]
+keywords = ["logitech", "hidpp", "rgb", "battery", "tray"]
 categories = ["command-line-utilities", "hardware-support"]
 
 [dependencies]
@@ -16,9 +16,27 @@ clap = { version = "4", features = ["derive"] }
 futures-lite = "2"
 openlogi-core = { git = "https://github.com/AprilNEA/OpenLogi", rev = "6e55f3773c7e629d7a81d270532466c16395574d", default-features = false }
 openlogi-hid = { git = "https://github.com/AprilNEA/OpenLogi", rev = "6e55f3773c7e629d7a81d270532466c16395574d" }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+tray-icon = "0.21"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSResponder", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSNotification", "NSObject"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 lto = "thin"

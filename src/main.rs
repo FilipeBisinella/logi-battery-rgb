@@ -1,26 +1,38 @@
-//! Minimal standalone event-driven daemon that maps a Logitech HID++ RGB
-//! device's battery level to its LED colour.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
+//! Minimal standalone event-driven tray app and daemon that maps a Logitech
+//! HID++ RGB device's battery level to its LED colour.
 //!
 //! Architecture:
-//! - Uses `openlogi-hid` ONLY (IOKit HID + HID++ 2.0) — no GUI, no network,
-//!   no Accessibility tap, no Camera, no G HUB, no OpenLogi agent.
+//! - Uses `openlogi-hid` ONLY (IOKit HID on macOS, Win32 HID on Windows) — no
+//!   network, no Accessibility tap, no Camera, no G HUB, no OpenLogi agent.
 //! - Primary path is **event-driven**: subscribes to HID++ push broadcasts
 //!   (`0x1004` UnifiedBattery / `0x1000` BatteryStatus, `0x1D4B`
 //!   WirelessDeviceStatus, and receiver `0x41` connection events) plus OS
 //!   USB/Bluetooth hotplug, so idle CPU and radio traffic are effectively zero.
 //! - Deep sleep clears volatile RGB RAM on the mouse: on mouse wake/reconnect
 //!   or receiver hotplug, the daemon immediately re-applies the battery colour.
-//!   A macOS host sleep is detected via wall-clock vs. monotonic drift and
-//!   forces a re-apply on the next event or fallback tick.
-//! - A slow safety-net timer (default 10 minutes) catches any missed wireless
-//!   packet, and a bounded short retry handles transient probe misses.
-//! - On `SIGINT` / `SIGTERM`, cleanly hands any `0x8071` RGB software-control
-//!   lease back to firmware.
+//!   A host sleep is detected via wall-clock vs. monotonic drift and forces a
+//!   re-apply on the next event or fallback tick.
+//! - Native menu bar (macOS) / system tray (Windows) icon displays live battery
+//!   percentage, active-usage discharging ETA, charging-to-full ETA, and
+//!   persisted settings, with single-instance Hide / Show support.
+//! - On Quit / `SIGINT` / `SIGTERM`, cleanly hands any `0x8071` RGB
+//!   software-control lease back to firmware.
 
 mod color;
+mod config;
+mod eta;
+mod icon;
+mod ipc;
 mod log;
+mod tray;
 
-use std::path::PathBuf;
+use std::io::IsTerminal as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -33,16 +45,21 @@ use openlogi_hid::write::{LightingWrite, RgbControlLease, release_rgb_control};
 use openlogi_hid::{
     ChannelRegistry, DeviceRoute, LightingMethod, SharedChannel, WeakSharedChannel,
 };
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use color::{ChargingMode, color_for_battery};
-use log::{DEFAULT_BACKUPS, DEFAULT_MAX_BYTES, RotatingFileWriter};
+use config::{AppConfig, TrayDisplayMode};
+use eta::{EtaTracker, StatsStore};
+use ipc::ControlCommand;
+use log::RotatingFileWriter;
+use tray::{AppCommand, TrayHandle, TraySnapshot};
 
 /// Brief settle after a mouse radio wake before sending an RGB write.
 const WAKE_SETTLE: Duration = Duration::from_millis(150);
 /// Brief settle after OS USB/Bluetooth hotplug before re-enumerating.
 const HOTPLUG_SETTLE: Duration = Duration::from_millis(400);
-/// Wall-vs-monotonic clock drift threshold indicating the Mac slept and woke.
+/// Wall-vs-monotonic clock drift threshold indicating the host slept and woke.
 const HOST_WAKE_DRIFT: Duration = Duration::from_secs(10);
 /// Short repair interval when `Enumerator::retry_needed_last_tick()` reports
 /// a transient probe miss or retiring channel.
@@ -81,30 +98,57 @@ impl From<Method> for LightingMethod {
 #[command(
     name = "logi-battery-rgb",
     version,
-    about = "Event-driven standalone daemon that maps a Logitech HID++ RGB device's battery level to its LED colour."
+    about = "Event-driven standalone tray app and daemon that maps a Logitech HID++ RGB device's battery level to its LED colour."
 )]
 struct Cli {
     /// Optional case-insensitive substring of the device name to target (e.g. `g305`).
-    /// When omitted, automatically selects the first online device exposing both
-    /// battery and RGB lighting capabilities.
+    /// Overrides `device` in `config.toml`.
     #[arg(long, value_name = "NAME")]
     device: Option<String>,
 
-    /// Safety-net fallback check interval in seconds (primary updates are push-driven).
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(5..))]
-    fallback_secs: u64,
+    /// Safety-net fallback check interval in seconds (min `5`).
+    /// Overrides `fallback_secs` in `config.toml`.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(5..))]
+    fallback_secs: Option<u64>,
 
     /// LED brightness percentage (`0`–`100`).
-    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u8).range(0..=100))]
-    brightness: u8,
+    /// Overrides `brightness` in `config.toml`.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    brightness: Option<u8>,
 
     /// How the LED behaves while charging.
-    #[arg(long, value_enum, default_value_t = ChargingMode::Battery)]
-    charging: ChargingMode,
+    /// Overrides `charging` in `config.toml`.
+    #[arg(long, value_enum)]
+    charging: Option<ChargingMode>,
+
+    /// Menu bar / tray icon display style (`icon-and-percent`, `icon-only`, `text-only`).
+    /// Overrides `tray_display` in `config.toml`.
+    #[arg(long, value_enum)]
+    tray_display: Option<TrayDisplayMode>,
 
     /// Which HID++ lighting path to drive.
     #[arg(long, value_enum, default_value_t = Method::Auto)]
     method: Method,
+
+    /// Run headless without a menu bar / system tray icon.
+    #[arg(long, conflicts_with_all = ["show_tray", "hide_tray", "toggle_tray", "quit_running"])]
+    no_tray: bool,
+
+    /// Tell the running instance to show its menu bar / tray icon and exit.
+    #[arg(long, conflicts_with_all = ["hide_tray", "toggle_tray", "quit_running", "once", "demo", "print_plist"])]
+    show_tray: bool,
+
+    /// Tell the running instance to hide its menu bar / tray icon and exit.
+    #[arg(long, conflicts_with_all = ["show_tray", "toggle_tray", "quit_running", "once", "demo", "print_plist"])]
+    hide_tray: bool,
+
+    /// Tell the running instance to toggle its menu bar / tray icon and exit.
+    #[arg(long, conflicts_with_all = ["show_tray", "hide_tray", "quit_running", "once", "demo", "print_plist"])]
+    toggle_tray: bool,
+
+    /// Ask the running instance to shut down cleanly and exit.
+    #[arg(long, conflicts_with_all = ["show_tray", "hide_tray", "toggle_tray", "once", "demo", "print_plist"])]
+    quit_running: bool,
 
     /// Read battery once, set the LED colour once, and exit without releasing
     /// `0x8071` control.
@@ -128,7 +172,7 @@ struct Cli {
     #[arg(
         long,
         value_name = "BINARY_PATH",
-        conflicts_with_all = ["once", "demo", "dry_run"]
+        conflicts_with_all = ["once", "demo", "dry_run", "show_tray", "hide_tray", "toggle_tray", "quit_running"]
     )]
     print_plist: Option<String>,
 
@@ -137,25 +181,60 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     log_file: Option<PathBuf>,
 
-    /// Maximum size of each log file in KiB before rotating (used with `--log-file`).
-    #[arg(
-        long,
-        default_value_t = (DEFAULT_MAX_BYTES / 1024) as u32,
-        value_parser = clap::value_parser!(u32).range(16..=102_400)
-    )]
-    log_max_kb: u32,
+    /// Maximum size of each log file in KiB before rotating (`16`–`102400`).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(16..=102_400))]
+    log_max_kb: Option<u32>,
 
-    /// Number of rotated log backups to keep (`.1` .. `.N`, used with `--log-file`).
-    #[arg(
-        long,
-        default_value_t = DEFAULT_BACKUPS as u8,
-        value_parser = clap::value_parser!(u8).range(0..=20)
-    )]
-    log_backups: u8,
+    /// Number of rotated log backups to keep (`.1` .. `.N`, `0`–`20`).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=20))]
+    log_backups: Option<u8>,
 }
 
-/// Tracks wall-clock vs monotonic-clock drift to detect macOS sleep/wake
-/// without linking AppKit.
+impl Cli {
+    /// Merge explicit CLI overrides on top of `base` loaded from `config.toml`.
+    fn merge_into(&self, base: &AppConfig) -> AppConfig {
+        let mut cfg = base.clone();
+        if let Some(device) = &self.device {
+            cfg.device = Some(device.clone());
+        }
+        if let Some(brightness) = self.brightness {
+            cfg.brightness = brightness;
+        }
+        if let Some(charging) = self.charging {
+            cfg.charging = charging;
+        }
+        if let Some(tray_display) = self.tray_display {
+            cfg.tray_display = tray_display;
+        }
+        if let Some(fallback_secs) = self.fallback_secs {
+            cfg.fallback_secs = fallback_secs;
+        }
+        if let Some(log_max_kb) = self.log_max_kb {
+            cfg.log_max_kb = log_max_kb;
+        }
+        if let Some(log_backups) = self.log_backups {
+            cfg.log_backups = log_backups;
+        }
+        cfg
+    }
+
+    fn remote_command(&self) -> Option<ControlCommand> {
+        if self.show_tray {
+            Some(ControlCommand::ShowTray)
+        } else if self.hide_tray {
+            Some(ControlCommand::HideTray)
+        } else if self.toggle_tray {
+            Some(ControlCommand::ToggleTray)
+        } else if self.quit_running {
+            Some(ControlCommand::Quit)
+        } else {
+            None
+        }
+    }
+}
+
+/// Tracks wall-clock vs monotonic-clock drift to detect host sleep/wake
+/// without linking AppKit or Win32 power notifications.
 struct HostWakeDetector {
     last_wall: SystemTime,
     last_mono: Instant,
@@ -191,6 +270,7 @@ struct ActiveTarget {
     channel: WeakSharedChannel,
     lease: Option<RgbControlLease>,
     last_color: Option<Rgb>,
+    last_battery: Option<BatteryInfo>,
 }
 
 impl ActiveTarget {
@@ -229,6 +309,78 @@ enum ReconcileOutcome {
     NotReady(String),
     /// Enumeration or RGB write failed.
     Failed(String),
+}
+
+/// Runtime state shared across daemon reconciliation ticks.
+struct DaemonState {
+    config: AppConfig,
+    config_file: PathBuf,
+    stats_file: PathBuf,
+    log_file: PathBuf,
+    method: LightingMethod,
+    dry_run: bool,
+    active: Option<ActiveTarget>,
+    last_known_name: Option<String>,
+    eta: EtaTracker,
+    tray: Option<TrayHandle>,
+}
+
+impl DaemonState {
+    fn publish_tray(&self) {
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        let snapshot = match &self.active {
+            Some(target) => {
+                let eta_label = match &target.last_battery {
+                    Some(bat) => self.eta.estimate(&target.name, bat).format_label(),
+                    None => "Reading battery…".to_owned(),
+                };
+                // Keep the tray icon tint at full semantic saturation even if
+                // the physical mouse LED is dimmed or turned off (`brightness = 0`).
+                let icon_color = target
+                    .last_battery
+                    .as_ref()
+                    .map(|bat| color_for_battery(bat, self.config.charging, 100))
+                    .or(target.last_color);
+                TraySnapshot {
+                    device_name: Some(target.name.clone()),
+                    online: true,
+                    battery: target.last_battery.clone(),
+                    color: icon_color,
+                    eta_label,
+                    config: self.config.clone(),
+                    quit: false,
+                }
+            }
+            None => TraySnapshot {
+                device_name: self.last_known_name.clone(),
+                online: false,
+                battery: None,
+                color: None,
+                eta_label: if self.last_known_name.is_some() {
+                    "Device asleep or offline".to_owned()
+                } else {
+                    "Waiting for device…".to_owned()
+                },
+                config: self.config.clone(),
+                quit: false,
+            },
+        };
+        tray.publish(snapshot);
+    }
+
+    fn save_config(&self) {
+        if let Err(err) = self.config.save(&self.config_file) {
+            warn!(error = %err, path = %self.config_file.display(), "failed to save config.toml");
+        }
+    }
+
+    fn save_stats(&self) {
+        if let Err(err) = self.eta.store().save(&self.stats_file) {
+            warn!(error = %err, path = %self.stats_file.display(), "failed to save battery-stats.json");
+        }
+    }
 }
 
 /// Pick the target device from `inventories`.
@@ -336,19 +488,16 @@ fn is_route_online(inventories: &[DeviceInventory], route: &DeviceRoute) -> bool
     })
 }
 
-/// Reconcile inventory and sync the LED colour. When `force_write` is `true`
-/// (e.g., first attach, mouse wake from sleep, transport switch, or macOS wake),
-/// clears the cached colour so the LED is rewritten even if the battery
-/// percentage didn't change — and stays pending if this pass returns early.
+/// Reconcile inventory, update active-time ETA tracking, sync the LED colour,
+/// and publish the latest snapshot to the tray UI.
 async fn reconcile(
     enumerator: &mut openlogi_hid::Enumerator,
     registry: &ChannelRegistry,
-    cli: &Cli,
-    active: &mut Option<ActiveTarget>,
+    state: &mut DaemonState,
     force_write: bool,
     reason: &str,
 ) -> ReconcileOutcome {
-    if force_write && let Some(target) = active.as_mut() {
+    if force_write && let Some(target) = state.active.as_mut() {
         target.last_color = None;
     }
 
@@ -376,11 +525,16 @@ async fn reconcile(
         warn!("HID++ device open failed — check HID device permissions or conflicting apps");
     }
 
-    let active_route = active.as_ref().map(|t| t.route.clone());
-    let Some(matched) = find_target(&inventories, cli.device.as_deref(), active_route.as_ref())
-    else {
-        if let Some(mut prev) = active.take() {
+    let now = Instant::now();
+    let active_route = state.active.as_ref().map(|t| t.route.clone());
+    let Some(matched) = find_target(
+        &inventories,
+        state.config.device.as_deref(),
+        active_route.as_ref(),
+    ) else {
+        if let Some(mut prev) = state.active.take() {
             info!(device = %prev.name, reason, "target device offline or disconnected");
+            state.eta.mark_offline(now);
             // Only attempt an over-the-wire lease release if the device itself is
             // still online. Behind a Lightspeed/Unifying receiver the receiver's
             // HID++ channel stays open after the mouse sleeps or powers off, so
@@ -388,14 +542,17 @@ async fn reconcile(
             if is_route_online(&inventories, &prev.route) {
                 prev.release_lease().await;
             }
+            state.publish_tray();
         } else {
             debug!(reason, "target device not currently online");
         }
-        return ReconcileOutcome::NotReady(match &cli.device {
+        return ReconcileOutcome::NotReady(match &state.config.device {
             Some(name) => format!("no online device matching `{name}` found"),
             None => "no online device with both battery and RGB lighting found".to_owned(),
         });
     };
+
+    state.last_known_name = Some(matched.name.clone());
 
     let Some(shared) = registry.lookup(&matched.route) else {
         debug!(device = %matched.name, route = %matched.route, "no open channel in registry yet");
@@ -410,29 +567,37 @@ async fn reconcile(
         ));
     };
 
-    let color = color_for_battery(&battery, cli.charging, cli.brightness);
-    let method: LightingMethod = cli.method.into();
+    if state.eta.observe(&matched.name, &battery, now) {
+        state.save_stats();
+    }
 
-    let is_new_connection = active
+    let color = color_for_battery(&battery, state.config.charging, state.config.brightness);
+
+    let is_new_connection = state
+        .active
         .as_ref()
         .is_none_or(|cur| !cur.same_connection(&matched.route, &shared));
-    let color_changed = active
+    let color_changed = state
+        .active
         .as_ref()
         .is_none_or(|cur| cur.last_color != Some(color));
 
     if is_new_connection {
-        if let Some(mut prev) = active.take()
+        if let Some(mut prev) = state.active.take()
             && is_route_online(&inventories, &prev.route)
         {
             prev.release_lease().await;
         }
-        *active = Some(ActiveTarget {
+        state.active = Some(ActiveTarget {
             name: matched.name.clone(),
             route: matched.route.clone(),
             channel: shared.downgrade(),
             lease: None,
             last_color: None,
+            last_battery: Some(battery.clone()),
         });
+    } else if let Some(target) = state.active.as_mut() {
+        target.last_battery = Some(battery.clone());
     }
 
     let should_write = is_new_connection || force_write || color_changed;
@@ -444,6 +609,7 @@ async fn reconcile(
             color = %color,
             "unchanged; skipping RGB write"
         );
+        state.publish_tray();
         return ReconcileOutcome::Synced;
     }
 
@@ -453,38 +619,77 @@ async fn reconcile(
         reason,
         battery = %format_battery(&battery),
         color = %format!("#{color}"),
-        dry_run = cli.dry_run,
+        dry_run = state.dry_run,
         "updating RGB colour"
     );
 
-    if let Some(target) = active.as_mut() {
-        if cli.dry_run {
+    if let Some(target) = state.active.as_mut() {
+        if state.dry_run {
             target.last_color = Some(color);
-        } else if let Err(err) = apply_rgb(&shared, method, color, &mut target.lease).await {
+        } else if let Err(err) = apply_rgb(&shared, state.method, color, &mut target.lease).await {
+            let err_msg = format!("RGB write failed for {}: {err}", target.name);
             warn!(device = %target.name, error = %err, "RGB write failed");
             // Keep last_color cleared so the next event/fallback retries.
             target.last_color = None;
-            return ReconcileOutcome::Failed(format!(
-                "RGB write failed for {}: {err}",
-                target.name
-            ));
+            state.publish_tray();
+            return ReconcileOutcome::Failed(err_msg);
         } else {
             target.last_color = Some(color);
         }
     }
+    state.publish_tray();
     ReconcileOutcome::Synced
+}
+
+/// Apply the current config's brightness/charging colour immediately on the
+/// active device (if online) without waiting for a full re-enumeration.
+async fn apply_current_config_live(state: &mut DaemonState) {
+    let Some(target) = state.active.as_mut() else {
+        state.publish_tray();
+        return;
+    };
+    let Some(battery) = target.last_battery.clone() else {
+        state.publish_tray();
+        return;
+    };
+    let color = color_for_battery(&battery, state.config.charging, state.config.brightness);
+    if target.last_color == Some(color) {
+        state.publish_tray();
+        return;
+    }
+    if state.dry_run {
+        target.last_color = Some(color);
+        state.publish_tray();
+        return;
+    }
+    if let Some(shared) = target.channel.upgrade() {
+        info!(
+            device = %target.name,
+            reason = "settings-change",
+            battery = %format_battery(&battery),
+            color = %format!("#{color}"),
+            "updating RGB colour"
+        );
+        match apply_rgb(&shared, state.method, color, &mut target.lease).await {
+            Ok(()) => target.last_color = Some(color),
+            Err(err) => {
+                warn!(device = %target.name, error = %err, "RGB write failed after settings change");
+                target.last_color = None;
+            }
+        }
+    }
+    state.publish_tray();
 }
 
 async fn run_once(
     enumerator: &mut openlogi_hid::Enumerator,
     registry: &ChannelRegistry,
-    cli: &Cli,
+    state: &mut DaemonState,
 ) -> Result<()> {
-    let mut active: Option<ActiveTarget> = None;
     let mut last_message = String::new();
 
     for attempt in 1..=ONCE_ATTEMPTS {
-        match reconcile(enumerator, registry, cli, &mut active, true, "once").await {
+        match reconcile(enumerator, registry, state, true, "once").await {
             ReconcileOutcome::Synced => return Ok(()),
             ReconcileOutcome::NotReady(msg) => {
                 last_message = msg;
@@ -504,16 +709,16 @@ async fn run_demo(
     enumerator: &mut openlogi_hid::Enumerator,
     registry: &ChannelRegistry,
     cli: &Cli,
+    config: &AppConfig,
     shutdown: &mut ShutdownSignal,
 ) -> Result<()> {
     let inventories = enumerator.enumerate().await.context("enumerate HID++")?;
-    let matched =
-        find_target(&inventories, cli.device.as_deref(), None).ok_or_else(|| {
-            match &cli.device {
-                Some(name) => anyhow!("no online device matching `{name}` found"),
-                None => anyhow!("no online device with both battery and RGB lighting found"),
-            }
-        })?;
+    let matched = find_target(&inventories, config.device.as_deref(), None).ok_or_else(|| {
+        match &config.device {
+            Some(name) => anyhow!("no online device matching `{name}` found"),
+            None => anyhow!("no online device with both battery and RGB lighting found"),
+        }
+    })?;
     let shared = registry
         .lookup(&matched.route)
         .ok_or_else(|| anyhow!("no open HID++ channel for {}", matched.name))?;
@@ -599,7 +804,7 @@ async fn run_demo(
     info!(device = %matched.name, step_ms = cli.demo_step_ms, "starting battery RGB demo");
     let mut outcome = Ok(());
     for (label, reading) in steps {
-        let color = color_for_battery(&reading, cli.charging, cli.brightness);
+        let color = color_for_battery(&reading, config.charging, config.brightness);
         println!("  [demo] {label:<18} -> #{color}");
         if !cli.dry_run
             && let Err(err) = apply_rgb(&shared, method, color, &mut lease).await
@@ -705,21 +910,6 @@ fn xml_escape(text: &str) -> String {
     out
 }
 
-fn default_log_path() -> String {
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .map_or_else(
-            || "/tmp/logi-battery-rgb.log".to_owned(),
-            |home| {
-                format!(
-                    "{}/Library/Logs/logi-battery-rgb.log",
-                    home.trim_end_matches('/')
-                )
-            },
-        )
-}
-
 fn stderr_log_path(log_path: &str) -> String {
     if let Some(stem) = log_path.strip_suffix(".log") {
         format!("{stem}-stderr.log")
@@ -740,26 +930,50 @@ fn render_launchagent_plist(binary_path: &str, default_log: &str, cli: &Cli) -> 
         args.push("--device".to_owned());
         args.push(device.clone());
     }
-    args.push("--brightness".to_owned());
-    args.push(cli.brightness.to_string());
-    args.push("--charging".to_owned());
-    args.push(value_name(cli.charging));
-    args.push("--method".to_owned());
-    args.push(value_name(cli.method));
-    args.push("--fallback-secs".to_owned());
-    args.push(cli.fallback_secs.to_string());
+    if let Some(brightness) = cli.brightness {
+        args.push("--brightness".to_owned());
+        args.push(brightness.to_string());
+    }
+    if let Some(charging) = cli.charging {
+        args.push("--charging".to_owned());
+        args.push(value_name(charging));
+    }
+    if let Some(tray_display) = cli.tray_display {
+        args.push("--tray-display".to_owned());
+        args.push(value_name(tray_display));
+    }
+    if !matches!(cli.method, Method::Auto) {
+        args.push("--method".to_owned());
+        args.push(value_name(cli.method));
+    }
+    if let Some(fallback_secs) = cli.fallback_secs {
+        args.push("--fallback-secs".to_owned());
+        args.push(fallback_secs.to_string());
+    }
+    if cli.no_tray {
+        args.push("--no-tray".to_owned());
+    }
     args.push("--log-file".to_owned());
     args.push(log_path);
-    args.push("--log-max-kb".to_owned());
-    args.push(cli.log_max_kb.to_string());
-    args.push("--log-backups".to_owned());
-    args.push(cli.log_backups.to_string());
+    if let Some(log_max_kb) = cli.log_max_kb {
+        args.push("--log-max-kb".to_owned());
+        args.push(log_max_kb.to_string());
+    }
+    if let Some(log_backups) = cli.log_backups {
+        args.push("--log-backups".to_owned());
+        args.push(log_backups.to_string());
+    }
 
     let arg_lines: String = args
         .iter()
         .map(|arg| format!("        <string>{}</string>\n", xml_escape(arg)))
         .collect();
     let escaped_stderr = xml_escape(&stderr_path);
+    let process_type = if cli.no_tray {
+        "Background"
+    } else {
+        "Interactive"
+    };
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -774,9 +988,12 @@ fn render_launchagent_plist(binary_path: &str, default_log: &str, cli: &Cli) -> 
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>{process_type}</string>
     <key>StandardOutPath</key>
     <string>{escaped_stderr}</string>
     <key>StandardErrorPath</key>
@@ -813,26 +1030,47 @@ fn update_repair_retry(
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+/// Open a file in the host OS's default editor/viewer (zero external crates).
+fn open_in_default_app(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let res = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let res = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let res = std::process::Command::new("xdg-open").arg(path).spawn();
 
-    if let Some(binary_path) = &cli.print_plist {
-        print!(
-            "{}",
-            render_launchagent_plist(binary_path, &default_log_path(), &cli)
-        );
-        return Ok(());
+    if let Err(err) = res {
+        warn!(path = %path.display(), error = %err, "failed to open file");
     }
+}
 
+/// Attach to parent console on Windows when invoked with CLI flags so `--help`,
+/// `--demo`, `--once`, etc. print output in PowerShell/cmd while double-clicking
+/// the `.exe` shows no console window.
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_cli() {
+    if std::env::args_os().len() > 1 {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_parent_console_if_cli() {}
+
+fn init_logging(log_file: Option<&Path>, max_kb: u32, backups: u8) -> Result<()> {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
 
-    if let Some(log_path) = &cli.log_file {
-        let max_bytes = u64::from(cli.log_max_kb) * 1024;
-        let writer =
-            RotatingFileWriter::open(log_path.clone(), max_bytes, usize::from(cli.log_backups))
-                .with_context(|| format!("open rotating log file {}", log_path.display()))?;
+    if let Some(path) = log_file {
+        let max_bytes = u64::from(max_kb) * 1024;
+        let writer = RotatingFileWriter::open(path.to_path_buf(), max_bytes, usize::from(backups))
+            .with_context(|| format!("open rotating log file {}", path.display()))?;
         tracing_subscriber::fmt()
             .with_env_filter(env_filter)
             .with_target(false)
@@ -845,7 +1083,16 @@ async fn main() -> Result<()> {
             .with_target(false)
             .init();
     }
+    Ok(())
+}
 
+/// Core async daemon loop shared between tray mode and `--no-tray` headless mode.
+async fn run_daemon(
+    mut state: DaemonState,
+    mut app_cmd_rx: mpsc::UnboundedReceiver<AppCommand>,
+    mut ipc_cmd_rx: mpsc::UnboundedReceiver<ControlCommand>,
+    _ipc_guard: Option<ipc::ServerGuard>,
+) -> Result<()> {
     let mut shutdown = ShutdownSignal::new();
 
     let registry = ChannelRegistry::default();
@@ -854,27 +1101,10 @@ async fn main() -> Result<()> {
         .with_registry(registry.clone())
         .with_event_notifier(event_tx);
 
-    if cli.demo {
-        return run_demo(&mut enumerator, &registry, &cli, &mut shutdown).await;
-    }
-
-    if cli.once {
-        return run_once(&mut enumerator, &registry, &cli).await;
-    }
-
-    let mut active: Option<ActiveTarget> = None;
     let mut repair_deadline: Option<tokio::time::Instant> = None;
     let mut repair_attempts: u8 = 0;
 
-    let _ = reconcile(
-        &mut enumerator,
-        &registry,
-        &cli,
-        &mut active,
-        true,
-        "startup",
-    )
-    .await;
+    let _ = reconcile(&mut enumerator, &registry, &mut state, true, "startup").await;
     update_repair_retry(&enumerator, &mut repair_deadline, &mut repair_attempts);
 
     let mut hotplug = match openlogi_hid::watch_hotplug() {
@@ -885,7 +1115,8 @@ async fn main() -> Result<()> {
         }
     };
 
-    let mut fallback_ticker = tokio::time::interval(Duration::from_secs(cli.fallback_secs));
+    let mut fallback_ticker =
+        tokio::time::interval(Duration::from_secs(state.config.fallback_secs));
     fallback_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume the immediate first tick (we already reconciled at startup).
     fallback_ticker.tick().await;
@@ -893,10 +1124,12 @@ async fn main() -> Result<()> {
     let mut wake_detector = HostWakeDetector::new();
 
     info!(
-        device = cli.device.as_deref().unwrap_or("<auto>"),
-        brightness = cli.brightness,
-        charging = ?cli.charging,
-        fallback_secs = cli.fallback_secs,
+        device = state.config.device.as_deref().unwrap_or("<auto>"),
+        brightness = state.config.brightness,
+        charging = ?state.config.charging,
+        tray_display = ?state.config.tray_display,
+        tray_visible = state.config.tray_visible,
+        fallback_secs = state.config.fallback_secs,
         "listening for HID++ battery & wake events (Ctrl+C / SIGTERM to stop)"
     );
 
@@ -906,6 +1139,66 @@ async fn main() -> Result<()> {
             () = shutdown.wait() => {
                 info!("shutting down");
                 break;
+            }
+            Some(cmd) = app_cmd_rx.recv() => {
+                match cmd {
+                    AppCommand::SetDisplayMode(mode) => {
+                        state.config.tray_display = mode;
+                        state.save_config();
+                        state.publish_tray();
+                    }
+                    AppCommand::SetBrightness(level) => {
+                        state.config.brightness = level.min(100);
+                        state.save_config();
+                        apply_current_config_live(&mut state).await;
+                    }
+                    AppCommand::SetChargingMode(mode) => {
+                        state.config.charging = mode;
+                        state.save_config();
+                        apply_current_config_live(&mut state).await;
+                    }
+                    AppCommand::SetTrayVisible(visible) => {
+                        state.config.tray_visible = visible;
+                        state.save_config();
+                        state.publish_tray();
+                    }
+                    AppCommand::OpenLogFile => {
+                        open_in_default_app(&state.log_file);
+                    }
+                    AppCommand::OpenConfigFile => {
+                        if !state.config_file.exists() {
+                            state.save_config();
+                        }
+                        open_in_default_app(&state.config_file);
+                    }
+                    AppCommand::Quit => {
+                        info!("quit requested from tray menu");
+                        break;
+                    }
+                }
+            }
+            Some(ctrl) = ipc_cmd_rx.recv() => {
+                match ctrl {
+                    ControlCommand::ShowTray => {
+                        state.config.tray_visible = true;
+                        state.save_config();
+                        state.publish_tray();
+                    }
+                    ControlCommand::HideTray => {
+                        state.config.tray_visible = false;
+                        state.save_config();
+                        state.publish_tray();
+                    }
+                    ControlCommand::ToggleTray => {
+                        state.config.tray_visible = !state.config.tray_visible;
+                        state.save_config();
+                        state.publish_tray();
+                    }
+                    ControlCommand::Quit => {
+                        info!("quit requested via local IPC");
+                        break;
+                    }
+                }
             }
             Some(source) = event_rx.recv() => {
                 // Reconcile on any HID++ notification: the event channel has
@@ -926,8 +1219,7 @@ async fn main() -> Result<()> {
                 let _ = reconcile(
                     &mut enumerator,
                     &registry,
-                    &cli,
-                    &mut active,
+                    &mut state,
                     saw_wake,
                     if saw_wake { "hidpp-wake" } else { "hidpp-event" },
                 ).await;
@@ -944,7 +1236,7 @@ async fn main() -> Result<()> {
                     tokio::time::sleep(HOTPLUG_SETTLE).await;
                     let _ = wake_detector.check_woke();
                     repair_attempts = 0;
-                    let _ = reconcile(&mut enumerator, &registry, &cli, &mut active, true, "hotplug").await;
+                    let _ = reconcile(&mut enumerator, &registry, &mut state, true, "hotplug").await;
                     update_repair_retry(&enumerator, &mut repair_deadline, &mut repair_attempts);
                 }
                 None => {
@@ -961,7 +1253,7 @@ async fn main() -> Result<()> {
                 repair_deadline = None;
                 repair_attempts = repair_attempts.saturating_add(1);
                 let woke = wake_detector.check_woke();
-                let _ = reconcile(&mut enumerator, &registry, &cli, &mut active, woke, "repair-retry").await;
+                let _ = reconcile(&mut enumerator, &registry, &mut state, woke, "repair-retry").await;
                 update_repair_retry(&enumerator, &mut repair_deadline, &mut repair_attempts);
             }
             _ = fallback_ticker.tick() => {
@@ -970,8 +1262,7 @@ async fn main() -> Result<()> {
                 let _ = reconcile(
                     &mut enumerator,
                     &registry,
-                    &cli,
-                    &mut active,
+                    &mut state,
                     woke,
                     if woke { "host-wake" } else { "fallback" },
                 ).await;
@@ -980,8 +1271,186 @@ async fn main() -> Result<()> {
         }
     }
 
-    if let Some(mut target) = active {
+    if let Some(mut target) = state.active.take() {
         target.release_lease().await;
+    }
+    state.save_stats();
+    if let Some(tray) = &state.tray {
+        tray.request_quit();
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    attach_parent_console_if_cli();
+    let cli = Cli::parse();
+
+    if let Some(binary_path) = &cli.print_plist {
+        print!(
+            "{}",
+            render_launchagent_plist(
+                binary_path,
+                &config::default_log_path().display().to_string(),
+                &cli
+            )
+        );
+        return Ok(());
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("create Tokio runtime")?;
+
+    // Handle remote control commands (`--show-tray`, `--hide-tray`, etc.).
+    if let Some(cmd) = cli.remote_command() {
+        let delivered = rt.block_on(ipc::send_command(cmd))?;
+        if delivered {
+            return Ok(());
+        }
+        bail!("no running logi-battery-rgb instance found");
+    }
+
+    let cfg_path = config::config_path();
+    let stats_path = config::stats_path();
+    let base_config = AppConfig::load(&cfg_path).unwrap_or_else(|err| {
+        eprintln!(
+            "warning: failed to load {}: {err:#}; using defaults",
+            cfg_path.display()
+        );
+        AppConfig::default()
+    });
+    let app_config = cli.merge_into(&base_config);
+
+    // Single-instance check for normal tray launches: if already running,
+    // ask the existing instance to unhide its tray icon and exit cleanly.
+    let tray_mode = !cli.once && !cli.demo && !cli.no_tray;
+    if tray_mode
+        && rt
+            .block_on(ipc::send_command(ControlCommand::ShowTray))
+            .unwrap_or(false)
+    {
+        return Ok(());
+    }
+
+    // Use rotating file logging when `--log-file` is passed, or automatically
+    // when launched non-interactively (macOS .app / LaunchAgent / Windows GUI).
+    let effective_log_file = if let Some(path) = &cli.log_file {
+        Some(path.clone())
+    } else if tray_mode && !std::io::stderr().is_terminal() {
+        Some(config::default_log_path())
+    } else {
+        None
+    };
+    init_logging(
+        effective_log_file.as_deref(),
+        app_config.log_max_kb,
+        app_config.log_backups,
+    )?;
+
+    let log_file_for_menu = effective_log_file.unwrap_or_else(config::default_log_path);
+
+    // One-shot / demo modes run directly on Tokio without a tray loop.
+    if cli.demo {
+        return rt.block_on(async {
+            let mut shutdown = ShutdownSignal::new();
+            let registry = ChannelRegistry::default();
+            let (event_tx, _event_rx) = event_channel();
+            let mut enumerator = openlogi_hid::host::enumerator()
+                .with_registry(registry.clone())
+                .with_event_notifier(event_tx);
+            run_demo(&mut enumerator, &registry, &cli, &app_config, &mut shutdown).await
+        });
+    }
+
+    if cli.once {
+        let mut state = DaemonState {
+            config: app_config,
+            config_file: cfg_path,
+            stats_file: stats_path.clone(),
+            log_file: log_file_for_menu,
+            method: cli.method.into(),
+            dry_run: cli.dry_run,
+            active: None,
+            last_known_name: None,
+            eta: EtaTracker::new(StatsStore::load(&stats_path)),
+            tray: None,
+        };
+        return rt.block_on(async {
+            let registry = ChannelRegistry::default();
+            let (event_tx, _event_rx) = event_channel();
+            let mut enumerator = openlogi_hid::host::enumerator()
+                .with_registry(registry.clone())
+                .with_event_notifier(event_tx);
+            run_once(&mut enumerator, &registry, &mut state).await
+        });
+    }
+
+    let (app_cmd_tx, app_cmd_rx) = mpsc::unbounded_channel();
+    let (ipc_cmd_tx, ipc_cmd_rx) = mpsc::unbounded_channel();
+    let ipc_guard = rt.block_on(async {
+        match ipc::start_server(ipc_cmd_tx) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                warn!(error = %err, "local IPC control server unavailable");
+                None
+            }
+        }
+    });
+
+    // Headless daemon mode (`--no-tray`).
+    if cli.no_tray {
+        let state = DaemonState {
+            config: app_config,
+            config_file: cfg_path,
+            stats_file: stats_path.clone(),
+            log_file: log_file_for_menu,
+            method: cli.method.into(),
+            dry_run: cli.dry_run,
+            active: None,
+            last_known_name: None,
+            eta: EtaTracker::new(StatsStore::load(&stats_path)),
+            tray: None,
+        };
+        return rt.block_on(run_daemon(state, app_cmd_rx, ipc_cmd_rx, ipc_guard));
+    }
+
+    // Native tray mode: main thread runs the OS event loop; background thread
+    // drives Tokio + HID++ + IPC.
+    let initial_snapshot = TraySnapshot::initial(app_config.clone());
+    let method: LightingMethod = cli.method.into();
+    let dry_run = cli.dry_run;
+    let mut worker_handle: Option<std::thread::JoinHandle<()>> = None;
+
+    tray::run_event_loop(initial_snapshot, app_cmd_tx, |tray_handle| {
+        let state = DaemonState {
+            config: app_config,
+            config_file: cfg_path,
+            stats_file: stats_path.clone(),
+            log_file: log_file_for_menu,
+            method,
+            dry_run,
+            active: None,
+            last_known_name: None,
+            eta: EtaTracker::new(StatsStore::load(&stats_path)),
+            tray: Some(tray_handle),
+        };
+        let handle = std::thread::Builder::new()
+            .name("hidpp-daemon".to_owned())
+            .spawn(move || {
+                if let Err(err) = rt.block_on(run_daemon(state, app_cmd_rx, ipc_cmd_rx, ipc_guard))
+                {
+                    tracing::error!(error = %err, "daemon exited with error");
+                }
+            });
+        match handle {
+            Ok(join) => worker_handle = Some(join),
+            Err(err) => tracing::error!(error = %err, "failed to spawn daemon thread"),
+        }
+    })?;
+
+    if let Some(join) = worker_handle {
+        let _ = join.join();
     }
     Ok(())
 }
@@ -1026,13 +1495,15 @@ mod tests {
     }
 
     #[test]
-    fn plist_forwards_method_and_escapes_args_and_log_path() {
+    fn plist_forwards_explicit_overrides_and_escapes_args_and_log_path() {
         let cli = Cli::parse_from([
             "logi-battery-rgb",
             "--device",
             "a&b<c>",
             "--method",
             "perkeyv2",
+            "--tray-display",
+            "icon-only",
             "--log-max-kb",
             "512",
             "--log-backups",
@@ -1041,13 +1512,34 @@ mod tests {
         let plist = render_launchagent_plist("/bin/x", "/Users/a&b/Library/Logs/app.log", &cli);
         assert!(plist.contains("<string>a&amp;b&lt;c&gt;</string>"));
         assert!(plist.contains("<string>--method</string>\n        <string>perkeyv2</string>"));
-        assert!(plist.contains("<string>--charging</string>\n        <string>battery</string>"));
+        assert!(
+            plist.contains("<string>--tray-display</string>\n        <string>icon-only</string>")
+        );
         assert!(plist.contains(
             "<string>--log-file</string>\n        <string>/Users/a&amp;b/Library/Logs/app.log</string>"
         ));
         assert!(plist.contains("<string>--log-max-kb</string>\n        <string>512</string>"));
         assert!(plist.contains("<string>--log-backups</string>\n        <string>4</string>"));
         assert!(plist.contains("<string>/Users/a&amp;b/Library/Logs/app-stderr.log</string>"));
+    }
+
+    #[test]
+    fn plist_with_no_overrides_defers_preferences_to_config_toml() {
+        let cli = Cli::parse_from(["logi-battery-rgb", "--print-plist", "/bin/x"]);
+        let plist = render_launchagent_plist("/bin/x", "/Users/u/Library/Logs/app.log", &cli);
+        assert!(!plist.contains("--brightness"));
+        assert!(!plist.contains("--charging"));
+        assert!(!plist.contains("--tray-display"));
+        assert!(plist.contains("<string>--log-file</string>"));
+        assert!(plist.contains("<key>SuccessfulExit</key>\n        <false/>"));
+        assert!(plist.contains("<string>Interactive</string>"));
+
+        let cli_headless =
+            Cli::parse_from(["logi-battery-rgb", "--print-plist", "/bin/x", "--no-tray"]);
+        let plist_headless =
+            render_launchagent_plist("/bin/x", "/Users/u/Library/Logs/app.log", &cli_headless);
+        assert!(plist_headless.contains("<string>--no-tray</string>"));
+        assert!(plist_headless.contains("<string>Background</string>"));
     }
 
     #[test]
@@ -1062,20 +1554,21 @@ mod tests {
             Cli::try_parse_from(["logi-battery-rgb", "--print-plist", "/bin/x", "--dry-run"])
                 .is_err()
         );
+        assert!(
+            Cli::try_parse_from(["logi-battery-rgb", "--print-plist", "/bin/x", "--show-tray"])
+                .is_err()
+        );
     }
 
     #[test]
     fn auto_detect_keeps_active_lighting_device_on_transient_missing_battery() {
         let (inv_without_battery, route) = sample_inventory(None);
-        // Without an active route, do not latch onto a device with no battery reading.
         assert!(find_target(std::slice::from_ref(&inv_without_battery), None, None).is_none());
-        // With an active route, keep matching it so the 0x8071 lease is not dropped.
         let kept = find_target(&[inv_without_battery], None, Some(&route))
             .expect("active lighting route should be retained");
         assert_eq!(kept.route, route);
         assert!(kept.battery.is_none());
 
-        // When battery is present, auto-detect selects it even without an active route.
         let (inv_with_battery, _) = sample_inventory(Some(BatteryInfo {
             percentage: Some(58),
             level: BatteryLevel::Good,

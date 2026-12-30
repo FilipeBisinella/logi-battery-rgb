@@ -3,6 +3,7 @@
 use clap::ValueEnum;
 use openlogi_core::color::Rgb;
 use openlogi_core::device::{BatteryInfo, BatteryLevel, BatteryStatus};
+use serde::{Deserialize, Serialize};
 
 /// Colour shown while charging in [`ChargingMode::Cyan`].
 pub const CHARGING_CYAN: Rgb = Rgb::new(0x00, 0xb4, 0xff);
@@ -20,7 +21,8 @@ const GRADIENT_STOPS: [(u8, Rgb); 4] = [
 ];
 
 /// How the LED behaves while the device is plugged in and charging.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
 pub enum ChargingMode {
     /// Follow the battery percentage gradient even while charging.
     Battery,

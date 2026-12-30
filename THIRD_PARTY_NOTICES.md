@@ -1,6 +1,6 @@
 # Third-Party Notices and Attribution
 
-`logi-battery-rgb` builds on open-source HID++ protocol and transport libraries:
+`logi-battery-rgb` builds on open-source HID++ protocol, transport, and native tray libraries:
 
 ## OpenLogi
 - **Project:** [AprilNEA/OpenLogi](https://github.com/AprilNEA/OpenLogi)
@@ -18,6 +18,12 @@
 - **Crate used:** `openlogi-async-hid`
 - **License:** `MIT`
 - **Authors:** sidit77, OpenLogi contributors
+
+## tray-icon & muda
+- **Projects:** [tauri-apps/tray-icon](https://github.com/tauri-apps/tray-icon) and [tauri-apps/muda](https://github.com/tauri-apps/muda)
+- **Crates used:** `tray-icon`, `muda`
+- **License:** Dual-licensed under `MIT OR Apache-2.0`
+- **Copyright:** Copyright (c) Tauri Programme within The Commons Conservancy
 
 ## Trademarks
 Logitech, Logitech G, LIGHTSPEED, LIGHTSYNC, and G305 X SUPERLIGHT are trademarks
