@@ -10,8 +10,13 @@ permissions:
   contents: write
 
 jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
   build-macos:
     name: macOS Universal (.dmg)
+    needs: [ci]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +53,7 @@ jobs:
 
   build-windows:
     name: Windows x86_64 (.exe & .zip)
+    needs: [ci]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
